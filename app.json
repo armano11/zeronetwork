@@ -1,4 +1,20 @@
 {
   "name": "ZeroNetwork",
-  "displayName": "ZeroNetwork"
+  "displayName": "ZeroNetwork",
+  "expo": {
+    "name": "ZeroNetwork",
+    "slug": "zeronetwork",
+    "version": "1.0.0",
+    "ios": {
+      "bundleIdentifier": "com.zeronetwork.app"
+    },
+    "android": {
+      "package": "com.zeronetwork"
+    },
+    "extra": {
+      "eas": {
+        "projectId": "7433e27e-9fe7-4359-a458-f7bb2a92c862"
+      }
+    }
+  }
 }

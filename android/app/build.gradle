@@ -57,7 +57,7 @@ react {
 /**
  * Set this to true to Run Proguard on Release builds to minify the Java bytecode.
  */
-def enableProguardInReleaseBuilds = false
+def enableProguardInReleaseBuilds = true
 
 /**
  * The preferred build flavor of JavaScriptCore (JSC)
@@ -84,7 +84,20 @@ android {
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode 1
         versionName "1.0"
+        ndk {
+            abiFilters "arm64-v8a" // Hackathon optimization: Drops emulator/32-bit support to slash native binary sizes in half
+        }
     }
+
+    sourceSets {
+        main {
+            res {
+                exclude '**/assets_models_*.tflite'
+                exclude '**/assets_models_*.flat'
+            }
+        }
+    }
+
     signingConfigs {
         debug {
             storeFile file('debug.keystore')
@@ -96,13 +109,21 @@ android {
     buildTypes {
         debug {
             signingConfig signingConfigs.debug
+            manifestPlaceholders = [usesCleartextTraffic: true]
         }
         release {
             // Caution! In production, you need to generate your own keystore file.
             // see https://reactnative.dev/docs/signed-apk-android.
             signingConfig signingConfigs.debug
             minifyEnabled enableProguardInReleaseBuilds
-            proguardFiles getDefaultProguardFile("proguard-android.txt"), "proguard-rules.pro"
+            shrinkResources true // Aggressively strips unused images, fonts, and layouts
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+            manifestPlaceholders = [usesCleartextTraffic: false]
+        }
+    }
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -115,5 +136,34 @@ dependencies {
         implementation("com.facebook.react:hermes-android")
     } else {
         implementation jscFlavor
+    }
+}
+
+gradle.projectsEvaluated {
+    tasks.configureEach { task ->
+        if (task.name.contains("Release") && (task.name.contains("Resources") || task.name.contains("Assets"))) {
+            task.doFirst {
+                deleteDuplicateTfliteModels(task.name, "doFirst")
+            }
+            task.doLast {
+                deleteDuplicateTfliteModels(task.name, "doLast")
+            }
+        }
+    }
+}
+
+def deleteDuplicateTfliteModels(taskName, phase) {
+    def rawDirs = [
+        file("C:/ZNB/app/intermediates/merged-not-compiled-resources/release/raw"),
+        file("C:/ZNB/app/intermediates/packaged_res/release/packageReleaseResources/raw"),
+        file("C:/ZNB/app/intermediates/res/merged/release/raw")
+    ]
+    rawDirs.each { dir ->
+        if (dir.exists()) {
+            fileTree(dir).include("**/assets_models_*.tflite").each { f ->
+                println "[ZNB_CLEAN_MODELS] [${taskName} - ${phase}] Deleting duplicate model file: ${f.name}"
+                f.delete()
+            }
+        }
     }
 }

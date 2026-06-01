@@ -34,6 +34,9 @@ local.properties
 *.keystore
 !debug.keystore
 .kotlin/
+android/app/src/main/res/
+android/app/src/main/assets/index.android.bundle
+android/gradle/gradle-daemon-jvm.properties
 
 # node.js
 #
@@ -73,3 +76,20 @@ yarn-error.log
 !.yarn/releases
 !.yarn/sdks
 !.yarn/versions
+
+# VS Code
+.vscode/
+
+# Logs and documentation
+*.log
+logcat.txt
+finalblueprint.txt
+hackathon_doc.txt
+
+# Configuration files
+rn_config.json
+
+# Environment
+.env
+.env.local
+.env.*.local

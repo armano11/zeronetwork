@@ -36,6 +36,15 @@
 	</dict>
 	<key>NSLocationWhenInUseUsageDescription</key>
 	<string></string>
+	<!-- VisionCamera: front camera for face recognition and liveness -->
+	<key>NSCameraUsageDescription</key>
+	<string>Zero Network uses your camera to verify your identity offline using facial recognition and liveness detection.</string>
+	<!-- Secure Enclave: FaceID for hardware-backed key protection -->
+	<key>NSFaceIDUsageDescription</key>
+	<string>Zero Network uses Face ID to protect biometric enrollment keys stored in the Secure Enclave.</string>
+	<!-- Keychain biometric access -->
+	<key>NSLocalAuthenticationUsageDescription</key>
+	<string>Zero Network uses device authentication to secure stored biometric templates.</string>
 	<key>UILaunchStoryboardName</key>
 	<string>LaunchScreen</string>
 	<key>UIRequiredDeviceCapabilities</key>
