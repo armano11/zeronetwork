@@ -11,7 +11,6 @@ import EnrollmentScreen from '../screens/EnrollmentScreen';
 import AuthScreen from '../screens/AuthScreen';
 import SyncStatusScreen from '../screens/SyncStatusScreen';
 import BenchmarkScreen from '../screens/BenchmarkScreen';
-import VaultScreen from '../screens/VaultScreen';
 
 export type RootStackParamList = {
   Home: undefined;
@@ -19,7 +18,6 @@ export type RootStackParamList = {
   Auth: undefined;
   SyncStatus: undefined;
   Benchmark: undefined;
-  Vault: undefined;
 };
 
 const Stack = createNativeStackNavigator<RootStackParamList>();
@@ -35,7 +33,6 @@ export default function AppNavigator() {
         <Stack.Screen name="Auth" component={AuthScreen} />
         <Stack.Screen name="SyncStatus" component={SyncStatusScreen} />
         <Stack.Screen name="Benchmark" component={BenchmarkScreen} />
-        <Stack.Screen name="Vault" component={VaultScreen} />
       </Stack.Navigator>
     </NavigationContainer>
   );

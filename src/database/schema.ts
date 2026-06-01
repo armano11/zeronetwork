@@ -1,13 +1,36 @@
 /**
- * Database schema definitions for ZeroNetwork offline authentication system.
- * Uses op-sqlite for maximum performance on both Android and iOS.
+ * Database schema for ZeroNetwork offline authentication system.
+ * Strictly aligned with the hackathon blueprint:
+ *   - enrolled_users: biometric face embeddings (vector stored as JSON)
+ *   - auth_logs: authentication events with idempotency_key + sync_status
  *
- * Tables:
- *   enrolled_users    — Biometric face embeddings (encrypted vectors)
- *   auth_logs         — Authentication event log with idempotent sync support
- *   encrypted_notes   — AES-GCM encrypted vault notes (face-gated)
- *   audit_chain       — Tamper-evident hash chain for log integrity
+ * Per the blueprint's P-256 ECDSA requirement, every auth_logs row stores:
+ *   - signature: DER-encoded ECDSA signature of the canonical payload
+ *   - public_key: SEC1-encoded P-256 public key (sent to Datalake 3.0)
+ *   - key_id: monotonic counter so re-enrollment creates a new keypair
+ *
+ * MIGRATION NOTE — DEV BUILDS ONLY
+ * =================================
+ * Because this build pre-dates a proper `PRAGMA user_version`-based
+ * migration framework, the first statement is a destructive `DROP TABLE
+ * IF EXISTS`. This forces a clean schema on every cold start, so any
+ * older build that had different column definitions does not produce
+ * "no such column" INSERT errors.
+ *
+ * For production: replace the DROP statements with a versioned migration
+ * that does ALTER TABLE … ADD COLUMN. The dev destructive path is the
+ * simpler and safer choice for a hackathon where enrolled users can
+ * be re-registered in 30 seconds.
  */
+
+// DEV-ONLY destructive reset. Safe on fresh install; nukes the schema on
+// any prior install. Re-enrolled users start with a clean slate.
+export const DROP_ENROLLED_USERS_TABLE = `
+  DROP TABLE IF EXISTS enrolled_users;
+`;
+export const DROP_AUTH_LOGS_TABLE = `
+  DROP TABLE IF EXISTS auth_logs;
+`;
 
 export const CREATE_ENROLLED_USERS_TABLE = `
   CREATE TABLE IF NOT EXISTS enrolled_users (
@@ -27,12 +50,16 @@ export const CREATE_AUTH_LOGS_TABLE = `
     id                TEXT PRIMARY KEY,
     user_id           TEXT NOT NULL,
     timestamp         INTEGER NOT NULL,
-    result            TEXT NOT NULL,
+    result            TEXT NOT NULL CHECK (result IN ('success','fail_liveness','fail_match','fail_spoof','fail_quality')),
     similarity        REAL,
     vector_hash       TEXT NOT NULL,
     idempotency_key   TEXT NOT NULL UNIQUE,
-    sync_status       TEXT NOT NULL DEFAULT 'pending',
-    signature         TEXT
+    sync_status       TEXT NOT NULL DEFAULT 'pending' CHECK (sync_status IN ('pending','synced','failed')),
+    sync_attempts     INTEGER NOT NULL DEFAULT 0,
+    public_key        BLOB NOT NULL,
+    key_id            INTEGER NOT NULL,
+    signature         BLOB NOT NULL,
+    created_at        INTEGER NOT NULL
   );
 `;
 
@@ -48,34 +75,20 @@ export const CREATE_TIMESTAMP_INDEX = `
   CREATE INDEX IF NOT EXISTS idx_auth_logs_timestamp ON auth_logs(timestamp);
 `;
 
-export const CREATE_ENCRYPTED_NOTES_TABLE = `
-  CREATE TABLE IF NOT EXISTS encrypted_notes (
-    id            TEXT PRIMARY KEY,
-    title         TEXT NOT NULL,
-    encrypted_txt TEXT NOT NULL,
-    iv            TEXT NOT NULL,
-    tag           TEXT NOT NULL,
-    created_at    INTEGER NOT NULL
-  );
-`;
-
-export const CREATE_AUDIT_CHAIN = `
-  CREATE TABLE IF NOT EXISTS audit_chain (
-    block_id   TEXT PRIMARY KEY,
-    log_id     TEXT NOT NULL,
-    prev_hash  TEXT NOT NULL,
-    block_hash TEXT NOT NULL,
-    height     INTEGER NOT NULL,
-    created_at INTEGER NOT NULL
-  );
+export const CREATE_USER_LOG_INDEX = `
+  CREATE INDEX IF NOT EXISTS idx_auth_logs_user ON auth_logs(user_id);
 `;
 
 export const ALL_SCHEMA_STATEMENTS = [
+  // 0-1: destructive reset (dev only)
+  DROP_ENROLLED_USERS_TABLE,
+  DROP_AUTH_LOGS_TABLE,
+  // 2-3: canonical tables
   CREATE_ENROLLED_USERS_TABLE,
   CREATE_AUTH_LOGS_TABLE,
+  // 4-7: indices
   CREATE_SYNC_INDEX,
   CREATE_USER_INDEX,
   CREATE_TIMESTAMP_INDEX,
-  CREATE_ENCRYPTED_NOTES_TABLE,
-  CREATE_AUDIT_CHAIN,
+  CREATE_USER_LOG_INDEX,
 ];

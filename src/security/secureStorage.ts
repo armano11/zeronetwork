@@ -1,154 +1,79 @@
 /**
- * Secure storage layer — unified across iOS and Android.
+ * Secure storage layer — P-256 ECDSA sign/verify over the canonical payload.
  *
- * Signing strategy (priority order):
- *   1. Native P-256 (ECDSA, hardware-backed) via SecureKeyModule
- *      - iOS:     Secure Enclave, SecKeyCreateSignature (X9.62 SHA-256)
- *      - Android: Android Keystore + StrongBox, SHA256withECDSA
- *   2. HMAC-SHA256 via SubtleCrypto (JS fallback — simulators / older devices)
+ * Every auth log is signed with the user's hardware-backed P-256 key
+ * (Secure Enclave on iOS, StrongBox/TEE on Android). The signature is
+ * verified by the Datalake 3.0 server using the public key that ships with
+ * the first sync of each user's logs.
  *
- * Enrollment keys use react-native-keychain for biometric-protected storage
- * of the enrollment marker. The 512-D vector itself lives in op-sqlite.
+ * FAIL-CLOSED: if the native module is missing, or the key cannot be
+ * created, or signing throws, this layer propagates the error. Callers
+ * must NOT swallow it — an unsigned log row is rejected.
  */
 
-import * as Keychain from 'react-native-keychain';
-import {Platform} from 'react-native';
 import {
-  generateP256Key,
-  p256Sign,
-  p256DeleteKey,
-  isNativeP256Available,
+  loadOrCreateKey,
+  sign as nativeSign,
+  exportPublicKey,
+  isHardwareBacked,
+  hardwareLabel as nativeHardwareLabel,
+  deleteKey as nativeDeleteKey,
+  getKeyId,
+  keystoreAlias,
 } from './secureKeyNative';
-import {bytesToBase64} from './encoding';
 
-// ─── Key Alias ────────────────────────────────────────────────────────────────
+// Re-export so existing imports keep working.
+export {keystoreAlias};
 
-const SERVICE_PREFIX = 'com.zeronetwork.auth';
-
-export function keystoreAlias(userId: string): string {
-  return `${SERVICE_PREFIX}.${userId}`;
+/**
+ * Called during enrollment — generates the user's P-256 keypair in hardware.
+ * Idempotent: if the key already exists, returns the existing public key.
+ */
+export async function storeEnrollmentKey(userId: string): Promise<{
+  publicKey: Uint8Array;
+  keyId: number;
+  isHardwareBacked: boolean;
+  label: string;
+}> {
+  const result = await loadOrCreateKey(userId);
+  const hw = await isHardwareBacked(userId);
+  return {
+    publicKey: result.key,
+    keyId: result.keyId,
+    isHardwareBacked: hw,
+    label: result.label,
+  };
 }
 
-// ─── Availability ─────────────────────────────────────────────────────────────
+/**
+ * Sign the canonical auth-log payload with the user's P-256 key.
+ * Throws on any failure (FAIL-CLOSED).
+ */
+export async function signAuthLog(
+  userId: string,
+  payload: string,
+): Promise<{signature: Uint8Array; publicKey: Uint8Array; keyId: number}> {
+  const signature = await nativeSign(userId, payload);
+  const publicKey = await exportPublicKey(userId);
+  const keyId = await getKeyId(userId);
+  if (signature.length === 0 || publicKey.length === 0) {
+    throw new Error('P-256 sign returned empty — hardware key missing?');
+  }
+  return {signature, publicKey, keyId};
+}
+
+export async function deleteEnrollmentKey(userId: string): Promise<void> {
+  await nativeDeleteKey(userId);
+}
 
 export async function keystoreAvailable(): Promise<boolean> {
   try {
-    const biometry = await Keychain.getSupportedBiometryType();
-    return biometry !== null;
+    return await isHardwareBacked('__probe__').catch(() => false);
   } catch {
     return false;
   }
 }
 
-// ─── Enrollment Key ───────────────────────────────────────────────────────────
-
-/**
- * Called during enrollment:
- *   1. Generates a hardware P-256 key pair (Secure Enclave / StrongBox)
- *   2. Stores enrollment marker in biometric-protected Keychain
- */
-export async function storeEnrollmentKey(
-  userId: string,
-  enrolledAt: number,
-): Promise<void> {
-  const alias = keystoreAlias(userId);
-
-  // Step 1: Generate hardware P-256 key pair (idempotent)
-  if (isNativeP256Available()) {
-    await generateP256Key(alias);
-  }
-
-  // Step 2: Generate and store strong cryptographic random secret
-  const rand = new Uint8Array(32);
-  globalThis.crypto.getRandomValues(rand);
-  const cryptoSecret = bytesToBase64(rand);
-
-  await Keychain.setGenericPassword(
-    userId,
-    cryptoSecret,
-    {
-      service: alias,
-      accessControl:
-        Keychain.ACCESS_CONTROL.BIOMETRY_CURRENT_SET,
-      accessible: Keychain.ACCESSIBLE.WHEN_PASSCODE_SET_THIS_DEVICE_ONLY,
-      securityLevel:
-        Platform.OS === 'android'
-          ? Keychain.SECURITY_LEVEL.SECURE_HARDWARE
-          : undefined,
-    },
-  );
-}
-
-// ─── Sign Auth Log ────────────────────────────────────────────────────────────
-
-/**
- * Signs the auth log payload using:
- *   - ECDSA P-256 (SHA-256) via native hardware module if available
- *   - HMAC-SHA256 via SubtleCrypto as JS fallback
- *
- * @param userId  The authenticated or attempted user ID
- * @param payload String to sign — format: `${idempotencyKey}:${timestamp}`
- * @returns Base64-encoded signature
- */
-export async function signAuthLog(
-  userId: string,
-  payload: string,
-): Promise<string> {
-  const alias = keystoreAlias(userId);
-
-  // ── Path 1: Native ECDSA P-256 (hardware) ────────────────────────────────
-  if (isNativeP256Available()) {
-    try {
-      const signature = await p256Sign(alias, payload);
-      return signature;
-    } catch (err) {
-      console.warn('[SecureKey] Native P-256 sign failed, falling back to HMAC:', err);
-    }
-  }
-
-  // ── Path 2: HMAC-SHA256 (JS fallback) ────────────────────────────────────
-  return hmacSign(userId, alias, payload);
-}
-
-// ─── HMAC-SHA256 Fallback ─────────────────────────────────────────────────────
-
-async function hmacSign(
-  userId: string,
-  alias: string,
-  payload: string,
-): Promise<string> {
-  try {
-    const credentials = await Keychain.getGenericPassword({service: alias});
-    if (!credentials) {
-      throw new Error('Enrollment credentials missing. Hardware key compromised or lost.');
-    }
-    const secret = credentials.password + alias;
-
-    const keyMaterial = await crypto.subtle.importKey(
-      'raw',
-      new TextEncoder().encode(secret),
-      {name: 'HMAC', hash: 'SHA-256'},
-      false,
-      ['sign'],
-    );
-    const sig = await crypto.subtle.sign(
-      'HMAC',
-      keyMaterial,
-      new TextEncoder().encode(payload),
-    );
-    return bytesToBase64(new Uint8Array(sig));
-  } catch (err) {
-    console.error('[SecureKey] HMAC fallback also failed:', err);
-    return '';
-  }
-}
-
-// ─── Delete ───────────────────────────────────────────────────────────────────
-
-export async function deleteEnrollmentKey(userId: string): Promise<void> {
-  const alias = keystoreAlias(userId);
-  if (isNativeP256Available()) {
-    await p256DeleteKey(alias).catch(() => {});
-  }
-  await Keychain.resetGenericPassword({service: alias}).catch(() => {});
+export async function hardwareLabel(): Promise<string> {
+  return await nativeHardwareLabel();
 }

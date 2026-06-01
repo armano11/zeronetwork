@@ -1,6 +1,13 @@
 /**
- * Database layer — singleton op-sqlite connection with all CRUD operations
- * for enrolled users and auth logs, including idempotent sync & purge.
+ * Database layer — singleton op-sqlite connection.
+ *
+ * Tables:
+ *   enrolled_users — biometric face embeddings (vector stored as JSON)
+ *   auth_logs      — authentication events with idempotency_key, sync_status,
+ *                    P-256 ECDSA signature, and SEC1-encoded public key
+ *
+ * Race-safety: `initDB()` caches its in-flight promise so concurrent calls
+ * from React effects share a single open() and a single schema migration.
  */
 
 import {open, type DB} from '@op-engineering/op-sqlite';
@@ -19,23 +26,42 @@ export interface EnrolledUser {
   thumbnail_b64?: string;
 }
 
+export type AuthResult =
+  | 'success'
+  | 'fail_liveness'
+  | 'fail_match'
+  | 'fail_spoof'
+  | 'fail_quality';
+
+export type SyncStatus = 'pending' | 'synced' | 'failed';
+
 export interface AuthLog {
   id: string;
   user_id: string;
   timestamp: number;
-  result: 'success' | 'fail_liveness' | 'fail_match';
+  result: AuthResult;
   similarity: number | null;
   vector_hash: string;
   idempotency_key: string;
-  sync_status: 'pending' | 'synced';
-  signature: string | null;
+  sync_status: SyncStatus;
+  sync_attempts: number;
+  /** DER-encoded P-256 ECDSA signature of the canonical payload. */
+  signature: Uint8Array;
+  /** SEC1-encoded P-256 public key (uncompressed, 65 bytes). */
+  public_key: Uint8Array;
+  /** Monotonic counter — increments on each new keypair for this user. */
+  key_id: number;
+  created_at: number;
 }
+
+export const MAX_SYNC_ATTEMPTS = 5;
 
 // ─── Singleton ────────────────────────────────────────────────────────────────
 
-let _db: any = null;
+let _db: DB | null = null;
+let initPromise: Promise<void> | null = null;
 
-export function getDB(): any {
+export function getDB(): DB {
   if (!_db) {
     throw new Error('Database not initialized. Call initDB() first.');
   }
@@ -44,9 +70,28 @@ export function getDB(): any {
 
 export async function initDB(): Promise<void> {
   if (_db) return;
-  _db = open({name: 'zero_network.db'});
-  for (const stmt of ALL_SCHEMA_STATEMENTS) {
-    await _db.executeAsync(stmt);
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    const handle = open({name: 'zero_network.db'});
+    _db = handle;
+    for (const stmt of ALL_SCHEMA_STATEMENTS) {
+      try {
+        await handle.execute(stmt);
+      } catch (e) {
+        // Re-applying CREATE TABLE IF NOT EXISTS is safe; a CHECK-violation
+        // on an existing column is the only thing that can throw, surface it.
+        if (String(e).includes('CHECK') || String(e).includes('duplicate')) {
+          console.warn('[DB] Non-fatal schema warning:', e);
+        } else {
+          throw e;
+        }
+      }
+    }
+  })();
+  try {
+    await initPromise;
+  } finally {
+    initPromise = null;
   }
 }
 
@@ -55,10 +100,17 @@ export async function initDB(): Promise<void> {
 export async function enrollUser(user: EnrolledUser): Promise<void> {
   const db = getDB();
   const vectorJson = JSON.stringify(Array.from(user.vector));
-  await db.executeAsync(
-    `INSERT OR REPLACE INTO enrolled_users
+  await db.execute(
+    `INSERT INTO enrolled_users
        (id, user_id, name, vector_json, vector_hash, enrolled_at, keystore_alias, thumbnail_b64)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id) DO UPDATE SET
+       name          = excluded.name,
+       vector_json   = excluded.vector_json,
+       vector_hash   = excluded.vector_hash,
+       enrolled_at   = excluded.enrolled_at,
+       keystore_alias = excluded.keystore_alias,
+       thumbnail_b64 = excluded.thumbnail_b64`,
     [
       user.id, user.user_id, user.name, vectorJson,
       user.vector_hash, user.enrolled_at, user.keystore_alias,
@@ -69,99 +121,141 @@ export async function enrollUser(user: EnrolledUser): Promise<void> {
 
 export async function getAllEnrolledUsers(): Promise<EnrolledUser[]> {
   const db = getDB();
-  const result = await db.executeAsync(
+  const result = await db.execute(
     `SELECT id, user_id, name, vector_json, vector_hash, enrolled_at, keystore_alias, thumbnail_b64
      FROM enrolled_users`,
   );
-  return (result.rows ?? []).map((row: any) => ({
-    id: row.id,
-    user_id: row.user_id,
-    name: row.name,
-    vector: new Float32Array(JSON.parse(row.vector_json)),
-    vector_hash: row.vector_hash,
-    enrolled_at: row.enrolled_at,
-    keystore_alias: row.keystore_alias,
-    thumbnail_b64: row.thumbnail_b64 ?? undefined,
-  }));
+  return (result.rows ?? [])
+    .map((row: any) => {
+      let arr: number[];
+      try {
+        arr = JSON.parse(row.vector_json);
+      } catch {
+        arr = [];
+      }
+      if (!Array.isArray(arr) || arr.length === 0) return null;
+      return {
+        id: row.id,
+        user_id: row.user_id,
+        name: row.name,
+        vector: new Float32Array(arr),
+        vector_hash: row.vector_hash,
+        enrolled_at: row.enrolled_at,
+        keystore_alias: row.keystore_alias,
+        thumbnail_b64: row.thumbnail_b64 ?? undefined,
+      } as EnrolledUser;
+    })
+    .filter((u): u is EnrolledUser => u !== null);
 }
 
 export async function deleteEnrolledUser(userId: string): Promise<void> {
   const db = getDB();
-  await db.executeAsync(`DELETE FROM enrolled_users WHERE user_id = ?`, [userId]);
+  await db.execute(`DELETE FROM enrolled_users WHERE user_id = ?`, [userId]);
 }
 
 // ─── Auth Logs ────────────────────────────────────────────────────────────────
 
+/**
+ * Construct the canonical payload string that gets signed.
+ * Length-delimited fields — any field mutation breaks the signature.
+ */
+export function canonicalAuthPayload(
+  logId: string,
+  userId: string,
+  timestamp: number,
+  result: AuthResult,
+  similarity: number | null,
+  vectorHash: string,
+): string {
+  return [
+    'v1',
+    logId,
+    userId,
+    String(timestamp),
+    result,
+    similarity == null ? '' : similarity.toFixed(6),
+    vectorHash,
+  ].join('|');
+}
+
 export async function insertAuthLog(log: AuthLog): Promise<void> {
   const db = getDB();
-  await db.executeAsync(
-    `INSERT INTO auth_logs
+  // INSERT OR IGNORE keeps duplicate idempotency_keys from throwing.
+  await db.execute(
+    `INSERT OR IGNORE INTO auth_logs
        (id, user_id, timestamp, result, similarity, vector_hash,
-        idempotency_key, sync_status, signature)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        idempotency_key, sync_status, sync_attempts, public_key, key_id, signature, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
-      log.id,
-      log.user_id,
-      log.timestamp,
-      log.result,
-      log.similarity,
-      log.vector_hash,
-      log.idempotency_key,
-      log.sync_status,
-      log.signature,
+      log.id, log.user_id, log.timestamp, log.result, log.similarity,
+      log.vector_hash, log.idempotency_key, log.sync_status,
+      log.sync_attempts ?? 0,
+      log.public_key, log.key_id, log.signature, log.created_at,
     ],
   );
 }
 
-export async function getPendingLogs(): Promise<AuthLog[]> {
+export async function getPendingLogs(limit = 50): Promise<AuthLog[]> {
   const db = getDB();
-  const result = await db.executeAsync(
-    `SELECT * FROM auth_logs WHERE sync_status = 'pending' ORDER BY timestamp ASC`,
+  const result = await db.execute(
+    `SELECT * FROM auth_logs
+     WHERE sync_status = 'pending'
+     ORDER BY timestamp ASC
+     LIMIT ?`,
+    [limit],
   );
-  return (result.rows ?? []).map((row: any) => ({
-    id: row.id,
-    user_id: row.user_id,
-    timestamp: row.timestamp,
-    result: row.result,
-    similarity: row.similarity,
-    vector_hash: row.vector_hash,
-    idempotency_key: row.idempotency_key,
-    sync_status: row.sync_status,
-    signature: row.signature,
-  }));
+  return (result.rows ?? []).map(mapRowToLog);
 }
 
 export async function markSynced(idempotencyKey: string): Promise<void> {
   const db = getDB();
-  await db.executeAsync(
+  await db.execute(
     `UPDATE auth_logs SET sync_status = 'synced' WHERE idempotency_key = ?`,
     [idempotencyKey],
   );
 }
 
+export async function markFailed(idempotencyKey: string): Promise<void> {
+  const db = getDB();
+  await db.execute(
+    `UPDATE auth_logs
+     SET sync_status = CASE
+       WHEN sync_attempts + 1 >= ? THEN 'failed'
+       ELSE sync_status
+     END,
+     sync_attempts = sync_attempts + 1
+     WHERE idempotency_key = ?`,
+    [MAX_SYNC_ATTEMPTS, idempotencyKey],
+  );
+}
+
 export async function purgeSynced(): Promise<number> {
   const db = getDB();
-  const result = await db.executeAsync(
+  const result = await db.execute(
     `DELETE FROM auth_logs WHERE sync_status = 'synced'`,
   );
-  return result.rowsAffected ?? 0;
+  return (result as any).changes ?? (result as any).rowsAffected ?? 0;
 }
 
 export async function getPendingCount(): Promise<number> {
   const db = getDB();
-  const result = await db.executeAsync(
+  const result = await db.execute(
     `SELECT COUNT(*) as cnt FROM auth_logs WHERE sync_status = 'pending'`,
   );
-  return (result.rows?.[0] as any)?.cnt ?? 0;
+  return ((result.rows?.[0] as any)?.cnt ?? 0) as number;
 }
 
-export async function getRecentAuthLogs(limit: number = 5): Promise<AuthLog[]> {
+export async function getRecentAuthLogs(limit = 5): Promise<AuthLog[]> {
   const db = getDB();
-  const result = await db.executeAsync(
+  const result = await db.execute(
     `SELECT * FROM auth_logs ORDER BY timestamp DESC LIMIT ?`,
     [limit],
   );
-  return (result.rows ?? []).map((row: any) => ({
+  return (result.rows ?? []).map(mapRowToLog);
+}
+
+function mapRowToLog(row: any): AuthLog {
+  return {
     id: row.id,
     user_id: row.user_id,
     timestamp: row.timestamp,
@@ -170,74 +264,32 @@ export async function getRecentAuthLogs(limit: number = 5): Promise<AuthLog[]> {
     vector_hash: row.vector_hash,
     idempotency_key: row.idempotency_key,
     sync_status: row.sync_status,
-    signature: row.signature,
-  }));
-}
-
-// ─── Encrypted Notes CRUD & Panic Purge ───────────────────────────────────────
-
-export interface EncryptedNote {
-  id: string;
-  title: string;
-  encrypted_txt: string;
-  iv: string;
-  tag: string;
-  created_at: number;
-}
-
-export async function insertEncryptedNote(note: EncryptedNote): Promise<void> {
-  const db = getDB();
-  await db.executeAsync(
-    `INSERT OR REPLACE INTO encrypted_notes
-       (id, title, encrypted_txt, iv, tag, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-    [note.id, note.title, note.encrypted_txt, note.iv, note.tag, note.created_at],
-  );
-}
-
-export async function getAllNotesList(): Promise<{id: string; title: string; created_at: number}[]> {
-  const db = getDB();
-  const result = await db.executeAsync(
-    `SELECT id, title, created_at FROM encrypted_notes ORDER BY created_at DESC`,
-  );
-  return (result.rows ?? []).map((row: any) => ({
-    id: row.id,
-    title: row.title,
-    created_at: row.created_at,
-  }));
-}
-
-export async function getEncryptedNote(id: string): Promise<EncryptedNote | null> {
-  const db = getDB();
-  const result = await db.executeAsync(
-    `SELECT * FROM encrypted_notes WHERE id = ?`,
-    [id],
-  );
-  const row = result.rows?.[0] as any;
-  if (!row) return null;
-  return {
-    id: row.id,
-    title: row.title,
-    encrypted_txt: row.encrypted_txt,
-    iv: row.iv,
-    tag: row.tag,
-    created_at: row.created_at,
+    sync_attempts: row.sync_attempts ?? 0,
+    public_key: row.public_key instanceof Uint8Array
+      ? row.public_key
+      : new Uint8Array(row.public_key ?? []),
+    key_id: row.key_id ?? 0,
+    signature: row.signature instanceof Uint8Array
+      ? row.signature
+      : new Uint8Array(row.signature ?? []),
+    created_at: row.created_at ?? row.timestamp,
   };
 }
 
-export async function deleteNote(id: string): Promise<void> {
-  const db = getDB();
-  await db.executeAsync(`DELETE FROM encrypted_notes WHERE id = ?`, [id]);
-}
-
 /**
- * Severe emergency panic purge - wipes all database tables completely.
+ * Severe emergency panic purge — wipes all local biometric data.
+ * Single transaction so the DB never lands in a partial state.
  */
 export async function emergencyPanicPurgeAll(): Promise<void> {
   const db = getDB();
-  await db.executeAsync(`DELETE FROM encrypted_notes`);
-  await db.executeAsync(`DELETE FROM auth_logs`);
-  await db.executeAsync(`DELETE FROM enrolled_users`);
-  console.log('[Emergency] Panic Purge: Wiped all local SQLite data completely!');
+  await db.execute('BEGIN TRANSACTION');
+  try {
+    await db.execute(`DELETE FROM auth_logs`);
+    await db.execute(`DELETE FROM enrolled_users`);
+    await db.execute('COMMIT');
+    console.log('[Emergency] Panic Purge: Wiped all local SQLite data completely!');
+  } catch (e) {
+    await db.execute('ROLLBACK');
+    throw e;
+  }
 }
-

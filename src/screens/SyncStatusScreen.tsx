@@ -1,15 +1,14 @@
 /**
  * SyncStatusScreen — Pending/synced log counts and manual sync. Premium redesign.
  */
-import React, {useCallback, useEffect, useRef, useState} from 'react';
-import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, ActivityIndicator, Alert, ScrollView, Animated, Platform, StatusBar} from 'react-native';
+import React, {useCallback, useState} from 'react';
+import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, ActivityIndicator, Alert, ScrollView, Platform, StatusBar} from 'react-native';
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import NetInfo from '@react-native-community/netinfo';
 import {getPendingCount} from '../database/db';
 import {syncPendingLogs} from '../sync/syncEngine';
 import {T} from '../theme';
-
-const AnimatedTouch = Animated.createAnimatedComponent(TouchableOpacity);
+import {ShimmerButton} from '../components/ShimmerButton';
 
 const SYNC_STEPS = [
   {num: '1', text: 'Each log carries a unique Idempotency-Key (UUID).'},
@@ -26,28 +25,11 @@ export default function SyncStatusScreen() {
   const [isSyncing, setIsSyncing]   = useState(false);
   const [lastResult, setLastResult] = useState<string | null>(null);
 
-  const borderShimmer = useRef(new Animated.Value(0)).current;
-
-  useEffect(() => {
-    Animated.loop(
-      Animated.timing(borderShimmer, {
-        toValue: 1,
-        duration: 3000,
-        useNativeDriver: false,
-      })
-    ).start();
-  }, [borderShimmer]);
-
-  const buttonBorderColor = borderShimmer.interpolate({
-    inputRange: [0, 0.33, 0.66, 1],
-    outputRange: [T.purple, '#A855F7', '#6366F1', T.purple],
-  });
-
   const refresh = useCallback(async () => {
     const count = await getPendingCount();
     setPending(count);
     const net = await NetInfo.fetch();
-    setIsOnline(!!(net.isConnected && net.isInternetReachable));
+    setIsOnline(net.isConnected === true && net.isInternetReachable !== false);
   }, []);
 
   useFocusEffect(useCallback(() => { refresh(); }, [refresh]));
@@ -113,11 +95,12 @@ export default function SyncStatusScreen() {
         )}
 
         {/* Sync Button */}
-        <AnimatedTouch
-          style={[s.syncBtn,
-            {borderColor: buttonBorderColor},
+        <ShimmerButton
+          style={[
+            s.syncBtn,
             allSynced && {backgroundColor: T.greenDeep, borderColor: T.borderGreen, shadowOpacity: 0},
-            (!isOnline || isSyncing) && s.syncBtnDisabled]}
+            (!isOnline || isSyncing) && s.syncBtnDisabled,
+          ]}
           onPress={handleManualSync}
           disabled={!isOnline || isSyncing}
           activeOpacity={0.85}>
@@ -126,7 +109,7 @@ export default function SyncStatusScreen() {
             : <Text style={[s.syncBtnText, allSynced && {color: T.green}]}>
                 {allSynced ? '✓  All Logs Synced' : `◉  Sync ${pending} Log${pending !== 1 ? 's' : ''} Now`}
               </Text>}
-        </AnimatedTouch>
+        </ShimmerButton>
 
         {/* Terminal Log Console */}
         <View style={s.terminalCard}>

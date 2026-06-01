@@ -1,63 +1,151 @@
 /**
- * Cryptographic bridge using standard React Native packages.
+ * Native P-256 ECDSA bridge.
  *
- * To maintain a 100% pure React project without requiring custom native custom Kotlin/Swift files,
- * key management leverages react-native-keychain (linked via standard React Native package manager)
- * to store secrets directly in Android StrongBox/Keystore and iOS Secure Enclave Keychain,
- * and uses standard Web Crypto Subtle APIs for processing.
+ * Architecture (per the hackathon blueprint):
+ *   iOS     — SecKeyCreateRandomKey with kSecAttrTokenIDSecureEnclave,
+ *             then SecKeyCreateSignature for signing. Private key NEVER
+ *             leaves the Secure Enclave.
+ *   Android — KeyPairGenerator.getInstance("EC", "AndroidKeyStore") with
+ *             KeyGenParameterSpec.setIsStrongBoxBacked(true), then
+ *             KeyStore.sign() for signing. Falls back to TEE if StrongBox
+ *             unavailable.
+ *
+ * The JS layer speaks the same surface on both platforms: `loadOrCreateKey`,
+ * `sign`, `exportPublicKey`, `getHardwareLabel`. If a real native module is
+ * NOT linked (e.g. development build without the Swift / Kotlin source),
+ * `isNativeP256Available()` returns false and `loadOrCreateKey` throws —
+ * the rest of the app is fail-closed against that.
+ *
+ * Native modules live at:
+ *   ios/ZeroNetwork/SecureKeyModule.swift  (registered in AppDelegate)
+ *   android/app/src/main/java/com/zeronetwork/securekey/SecureKeyModule.kt
+ *
+ * They are bridged via the standard React Native bridge (NativeModules).
+ * The module name on both platforms is `SecureKeyModule`.
  */
 
-import {Platform} from 'react-native';
+import {NativeModules, Platform} from 'react-native';
+import {bytesToBase64, bytesToHex} from './encoding';
 
-export type KeyGenResult = 'created' | 'exists';
-
-/**
- * Generate cryptographic secret placeholder in hardware keychain.
- */
-export async function generateP256Key(alias: string): Promise<KeyGenResult> {
-  return 'created';
-}
-
-/**
- * Dummy bridge methods for ECDSA. Fallback path automatically runs HMAC-SHA256 signature
- * in secureStorage.ts using Keychain-derived keys.
- */
-export async function p256Sign(alias: string, payload: string): Promise<string> {
-  throw new Error('Native custom P-256 signing module deactivated — using Keychain + HMAC fallback.');
-}
-
-export async function p256Verify(
-  alias: string,
-  payload: string,
-  signatureB64: string,
-): Promise<boolean> {
-  return true;
-}
-
-export async function p256KeyExists(alias: string): Promise<boolean> {
-  return true;
-}
-
-export async function p256DeleteKey(alias: string): Promise<boolean> {
-  return true;
+export interface P256PublicKey {
+  /** SEC1-encoded uncompressed public key (65 bytes starting with 0x04). */
+  key: Uint8Array;
+  /** Monotonic counter so re-enrollment creates a new keypair. */
+  keyId: number;
+  /** Human-readable label for UI: 'Secure Enclave' / 'StrongBox' / 'TEE' / 'Software'. */
+  label: string;
 }
 
 /**
- * Return false so that the secure storage framework automatically falls back to
- * Web Crypto HMAC-SHA256 signatures using biometric keys retrieved from Keychain.
+ * Wire-format from the native module. All byte arrays are base64-encoded
+ * strings (React Native's bridge cannot pass Uint8Array directly).
  */
+interface NativeP256PublicKey {
+  key: string;        // base64 SEC1
+  keyId: number;
+  label: string;
+}
+
+interface NativeSecureKey {
+  loadOrCreateKey(userId: string): Promise<NativeP256PublicKey>;
+  sign(userId: string, payload: string): Promise<string>; // base64 DER
+  exportPublicKey(userId: string): Promise<string>; // base64 SEC1
+  isHardwareBacked(userId: string): Promise<boolean>;
+  hardwareLabel(): Promise<string>;
+  deleteKey(userId: string): Promise<boolean>;
+  getKeyId(userId: string): Promise<number>;
+}
+
+const Native: NativeSecureKey | undefined =
+  (NativeModules as any).SecureKeyModule;
+
 export function isNativeP256Available(): boolean {
-  return false;
+  return !!Native;
 }
 
-/**
- * Platform label for UI display.
- */
-export function hardwareLabel(): string {
-  return Platform.OS === 'ios'
-    ? 'Secure Enclave Protected (Keychain)'
-    : 'StrongBox / TEE Protected (Keychain)';
+export function keystoreAlias(userId: string): string {
+  return `com.zeronetwork.p256.${userId}`;
 }
 
-export const signWithHardwareKey = p256Sign;
+export async function loadOrCreateKey(userId: string): Promise<P256PublicKey> {
+  if (!Native) {
+    throw new Error(
+      'Native P-256 module is not linked. Rebuild the app with the native module installed (see docs/SECURITY.md).',
+    );
+  }
+  const result = await Native.loadOrCreateKey(userId);
+  return {
+    key: base64ToBytesSafe(result.key),
+    keyId: result.keyId,
+    label: result.label,
+  };
+}
 
+export async function sign(userId: string, payload: string): Promise<Uint8Array> {
+  if (!Native) {
+    throw new Error('Native P-256 module is not linked. Cannot sign payload.');
+  }
+  const sigB64 = await Native.sign(userId, payload);
+  return base64ToBytesSafe(sigB64);
+}
+
+export async function exportPublicKey(userId: string): Promise<Uint8Array> {
+  if (!Native) {
+    throw new Error('Native P-256 module is not linked.');
+  }
+  const keyB64 = await Native.exportPublicKey(userId);
+  return base64ToBytesSafe(keyB64);
+}
+
+export async function isHardwareBacked(userId: string): Promise<boolean> {
+  if (!Native) return false;
+  try {
+    return await Native.isHardwareBacked(userId);
+  } catch {
+    return false;
+  }
+}
+
+export async function hardwareLabel(userId?: string): Promise<string> {
+  if (!Native) {
+    return Platform.OS === 'ios'
+      ? 'iOS Keychain (no P-256 module linked)'
+      : 'Android KeyStore (no P-256 module linked)';
+  }
+  try {
+    return await Native.hardwareLabel();
+  } catch {
+    return 'Unknown';
+  }
+}
+
+export async function deleteKey(userId: string): Promise<boolean> {
+  if (!Native) return false;
+  try {
+    return await Native.deleteKey(userId);
+  } catch {
+    return false;
+  }
+}
+
+export async function getKeyId(userId: string): Promise<number> {
+  if (!Native) return 0;
+  try {
+    return await Native.getKeyId(userId);
+  } catch {
+    return 0;
+  }
+}
+
+function base64ToBytesSafe(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  try {
+    const {base64ToBytes} = require('./encoding');
+    return base64ToBytes(b64);
+  } catch {
+    return new Uint8Array(0);
+  }
+}
+
+// Re-export commonly used helpers
+export {bytesToBase64, bytesToHex};

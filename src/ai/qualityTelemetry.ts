@@ -2,69 +2,72 @@
  * Biometric Face Quality Telemetry & Feedback
  * ─────────────────────────────────────────────────────────────────────────────
  * Real-time analyzer that checks the face angle, brightness, crop ratio, and
- * motion blur. It provides immediate text-to-speech or UI visual feedback to
- * the user (e.g. "Move closer," "Too dark," "Turn slightly left") during
- * 3D face mesh scan or verification.
+ * motion blur. Provides immediate text/UI visual feedback to the user
+ * (e.g. "Move closer," "Too dark," "Turn slightly left") during the
+ * liveness check.
+ *
+ * Thresholds live in `qualityThresholds.ts` (single source of truth).
  */
+
+import {QUALITY_THRESHOLDS} from './qualityThresholds';
 
 export interface TelemetryFeedback {
   shouldCapture: boolean;
   message: string;
   brightnessScore: number;
   blurScore: number;
-  pitch: number; // head tilt up/down
-  yaw: number;   // head turn left/right
-  roll: number;  // head rotation
+  pitch: number;
+  yaw: number;
+  roll: number;
 }
 
-/**
- * Evaluates raw camera face metrics and returns actionable UI instructions.
- */
 export function evaluateQualityTelemetry(
   yaw: number,
   pitch: number,
   roll: number,
-  brightness: number, // normalized 0 to 1
-  blur: number,       // variance of laplacian (higher is sharper)
-  faceWidthRatio: number // face width divided by frame width
+  brightness: number,
+  blur: number,
+  faceWidthRatio: number,
 ): TelemetryFeedback {
-  // Thresholds
-  const MIN_BRIGHTNESS = 0.35;
-  const MAX_BRIGHTNESS = 0.90;
-  const MIN_SHARPNESS = 15.0; // blur score threshold
-  const MIN_FACE_WIDTH_RATIO = 0.25; // face must take at least 25% of frame width
-  
+  // Validate inputs: NaN/Garbage → refuse to capture
+  if (
+    !Number.isFinite(yaw) || !Number.isFinite(pitch) || !Number.isFinite(roll) ||
+    !Number.isFinite(brightness) || !Number.isFinite(blur) || !Number.isFinite(faceWidthRatio)
+  ) {
+    return {
+      shouldCapture: false,
+      message: 'Hold the device steady',
+      brightnessScore: 0,
+      blurScore: 0,
+      pitch, yaw, roll,
+    };
+  }
+
+  const T = QUALITY_THRESHOLDS;
   let shouldCapture = true;
   let message = 'Face Aligned. Keep still.';
 
-  // Check head orientation angle
-  if (Math.abs(yaw) > 15) {
+  if (Math.abs(yaw) > T.maxYawDeg) {
     shouldCapture = false;
-    message = yaw > 0 ? 'Turn slightly left' : 'Turn slightly right';
-  } else if (Math.abs(pitch) > 12) {
+    message = yaw > 0 ? 'Turn slightly LEFT' : 'Turn slightly RIGHT';
+  } else if (Math.abs(pitch) > T.maxPitchDeg) {
     shouldCapture = false;
     message = pitch > 0 ? 'Lower your chin' : 'Raise your chin';
-  } else if (Math.abs(roll) > 10) {
+  } else if (Math.abs(roll) > T.maxRollDeg) {
     shouldCapture = false;
-    message = 'Straighten your face';
-  }
-  // Check face distance / size
-  else if (faceWidthRatio < MIN_FACE_WIDTH_RATIO) {
+    message = roll > 0 ? 'Tilt your head slightly LEFT' : 'Tilt your head slightly RIGHT';
+  } else if (faceWidthRatio < 0.25) {
     shouldCapture = false;
     message = 'Move closer to the camera';
-  }
-  // Check illumination
-  else if (brightness < MIN_BRIGHTNESS) {
+  } else if (brightness < T.brightnessMin) {
     shouldCapture = false;
     message = 'Find a brighter spot';
-  } else if (brightness > MAX_BRIGHTNESS) {
+  } else if (brightness > T.brightnessMax) {
     shouldCapture = false;
     message = 'Too much direct light';
-  }
-  // Check focus / blur
-  else if (blur < MIN_SHARPNESS) {
+  } else if (blur < T.minSharpness) {
     shouldCapture = false;
-    message = 'Hold still. Unblurring...';
+    message = 'Hold still. Unblurring…';
   }
 
   return {
@@ -72,8 +75,6 @@ export function evaluateQualityTelemetry(
     message,
     brightnessScore: brightness,
     blurScore: blur,
-    pitch,
-    yaw,
-    roll
+    pitch, yaw, roll,
   };
 }

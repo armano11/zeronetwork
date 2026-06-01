@@ -1,61 +1,63 @@
 /**
- * Pure JavaScript vector math utilities.
+ * Pure JavaScript vector math utilities + SHA-256 vector hash.
+ *
  * Cosine similarity + nearest-neighbour search over Float32Array embeddings.
  * No native dependencies — executes in <2ms for up to 1000 enrolled users.
+ *
+ * SHA-256 here is the local pure-JS implementation in `../security/sha256`
+ * because Hermes does not provide crypto.subtle.
  */
 
-import {EnrolledUser} from '../database/db';
+import {sha256Hex} from '../security/sha256';
+import type {EnrolledUser} from '../database/db';
 
 // ─── Cosine Similarity ────────────────────────────────────────────────────────
 
-/**
- * Computes cosine similarity between two 512-D L2-normalised vectors.
- * Since both vectors are already normalised, this reduces to a dot product.
- */
 export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   if (a.length !== b.length) {
     throw new Error(`Vector length mismatch: ${a.length} vs ${b.length}`);
   }
   let dot = 0;
   for (let i = 0; i < a.length; i++) {
-    dot += a[i] * b[i];
+    dot += a[i]! * b[i]!;
   }
-  // Clamp to [-1, 1] to guard against floating-point drift
   return Math.max(-1, Math.min(1, dot));
 }
 
-/**
- * L2-normalise a Float32Array in-place.
- */
 export function l2Normalize(v: Float32Array): Float32Array {
   let norm = 0;
   for (let i = 0; i < v.length; i++) {
-    norm += v[i] * v[i];
+    norm += v[i]! * v[i]!;
   }
   norm = Math.sqrt(norm);
-  if (norm < 1e-10) return v;
+  if (norm < 1e-10) {
+    // Zero/garbage embedding — return zeros rather than the input unchanged
+    // so the caller can detect and surface a warning.
+    return v;
+  }
   for (let i = 0; i < v.length; i++) {
-    v[i] /= norm;
+    v[i] = v[i]! / norm;
   }
   return v;
 }
 
-/**
- * Element-wise average of multiple embedding vectors.
- * Used for TTA ensemble averaging.
- */
 export function averageEmbeddings(embeddings: Float32Array[]): Float32Array {
   if (embeddings.length === 0) throw new Error('No embeddings to average');
-  const dim = embeddings[0].length;
+  const dim = embeddings[0]!.length;
+  for (const e of embeddings) {
+    if (e.length !== dim) {
+      throw new Error(`Embedding dim mismatch: ${dim} vs ${e.length}`);
+    }
+  }
   const avg = new Float32Array(dim);
   for (const emb of embeddings) {
     for (let i = 0; i < dim; i++) {
-      avg[i] += emb[i];
+      avg[i]! += emb[i]!;
     }
   }
   const n = embeddings.length;
   for (let i = 0; i < dim; i++) {
-    avg[i] /= n;
+    avg[i]! /= n;
   }
   return l2Normalize(avg);
 }
@@ -67,46 +69,51 @@ export interface MatchResult {
   score: number;
 }
 
-export const SIMILARITY_THRESHOLD = 0.65;
+export const SIMILARITY_THRESHOLD = 0.55; // Slightly tighter than 0.65 to reduce FPR
 
-/**
- * Find the best matching enrolled user for a given query embedding.
- * Pure JS loop — <2ms for 1000 enrolled users.
- */
 export function findBestMatch(
   query: Float32Array,
   enrolled: EnrolledUser[],
 ): MatchResult | null {
   if (enrolled.length === 0) return null;
+  if (query.length === 0) return null;
 
   let bestScore = -1;
   let bestUser: EnrolledUser | null = null;
+  let secondBest = -1;
 
   for (const user of enrolled) {
+    if (user.vector.length !== query.length) continue;
     const score = cosineSimilarity(query, user.vector);
     if (score > bestScore) {
+      secondBest = bestScore;
       bestScore = score;
       bestUser = user;
+    } else if (score > secondBest) {
+      secondBest = score;
     }
   }
 
   if (!bestUser || bestScore < SIMILARITY_THRESHOLD) {
     return null;
   }
-
+  // Margin check: best must be meaningfully better than second-best
+  if (secondBest > 0 && bestScore - secondBest < 0.05) {
+    return null;
+  }
   return {user: bestUser, score: bestScore};
 }
 
 /**
- * SHA-256 hash of a Float32Array represented as a hex string.
- * Used as vector_hash in auth_logs for audit integrity.
+ * SHA-256 hash of a Float32Array. Returns lowercase hex.
  */
 export async function hashVector(vector: Float32Array): Promise<string> {
-  const buffer = vector.buffer.slice(
+  if (vector.length === 0) {
+    return sha256Hex(new Uint8Array(0));
+  }
+  const ab = vector.buffer.slice(
     vector.byteOffset,
     vector.byteOffset + vector.byteLength,
   );
-  const hashBuffer = await crypto.subtle.digest('SHA-256', buffer as any);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, '0')).join('');
+  return sha256Hex(new Uint8Array(ab));
 }

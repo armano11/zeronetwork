@@ -19,10 +19,4 @@ buildscript {
     }
 }
 
-allprojects {
-    if (project.name == "app") {
-        project.layout.buildDirectory.set(file("C:/ZNB/app"))
-    }
-}
-
 apply plugin: "com.facebook.react.rootproject"

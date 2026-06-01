@@ -16,17 +16,17 @@ import {
 import {GestureHandlerRootView} from 'react-native-gesture-handler';
 
 import {initDB} from './src/database/db';
-import {initModels} from './src/ai/models';
+import {loadAllModels, getInferenceMode} from './src/ai/inference';
+import {isNativeP256Available, hardwareLabel} from './src/security/secureKeyNative';
 import {startNetworkListener} from './src/sync/networkListener';
-import {configureBackgroundSync} from './src/sync/backgroundSync';
 import AppNavigator from './src/navigation/AppNavigator';
 
 // ── Boot sequence steps ───────────────────────────────────────────────────────
 const BOOT_STEPS = [
-  {id: 0, label: 'INIT SECURE STORAGE',    detail: 'op-sqlite · AES-256-GCM vault'},
-  {id: 1, label: 'START NETWORK LISTENER', detail: 'background sync · idempotent datalake'},
-  {id: 2, label: 'CONFIGURE BACKGROUND SYNC', detail: 'react-native-background-fetch'},
-  {id: 3, label: 'LOAD AI MODELS',         detail: 'EdgeFace-XS · MiniFASNetV2 · ONNX'},
+  {id: 0, label: 'INIT DATABASE',          detail: 'op-sqlite · local SQLite (no PII at rest)'},
+  {id: 1, label: 'START NETWORK LISTENER', detail: 'NetInfo · idempotent Datalake 3.0 sync'},
+  {id: 2, label: 'DETECT HARDWARE P-256',  detail: isNativeP256Available() ? 'Secure Enclave / StrongBox module linked' : 'Native module NOT linked — auth will fail-closed'},
+  {id: 3, label: 'LOAD AI MODELS',         detail: ''},
   {id: 4, label: 'SYSTEM ONLINE',          detail: 'zero-network · offline biometric auth'},
 ];
 
@@ -85,8 +85,25 @@ function TypewriterLine({
   );
 }
 
+// ── Fatal banner (native module missing) ─────────────────────────────────────
+function FatalErrorBanner({error}: {error: string}) {
+  if (!error) return null;
+  return (
+    <View style={fatal.root}>
+      <View style={fatal.box}>
+        <Text style={fatal.title}>⛔ NATIVE P-256 MODULE NOT LINKED</Text>
+        <Text style={fatal.body}>{error}</Text>
+        <Text style={fatal.body}>
+          Auth will fail-closed. See docs/SECURITY.md for native wiring
+          instructions (Xcode Compile Sources, Gradle sync).
+        </Text>
+      </View>
+    </View>
+  );
+}
+
 // ── Boot screen ───────────────────────────────────────────────────────────────
-function BootScreen({currentStep, error}: {currentStep: number; error: string | null}) {
+function BootScreen({currentStep, error, nativeMissing}: {currentStep: number; error: string | null; nativeMissing: string | null}) {
   const logoScale  = useRef(new Animated.Value(0.7)).current;
   const logoOpacity = useRef(new Animated.Value(0)).current;
   const barWidths  = useRef(BOOT_STEPS.map(() => new Animated.Value(0))).current;
@@ -233,17 +250,21 @@ function BootScreen({currentStep, error}: {currentStep: number; error: string | 
         </Animated.View>
       )}
 
+      {/* Native P-256 module missing — non-fatal banner, but auth is dead */}
+      <FatalErrorBanner error={nativeMissing ?? ''} />
+
       {/* Version footer */}
-      <Text style={bs.version}>v1.0.0 · zero-network · P-256 + AES-256-GCM</Text>
+      <Text style={bs.version}>v1.0.0 · zero-network · P-256 ECDSA + hardware-backed keys</Text>
     </View>
   );
 }
 
 // ── Root component ────────────────────────────────────────────────────────────
 export default function App() {
-  const [appState,   setAppState]   = useState<AppState>('booting');
-  const [bootStep,   setBootStep]   = useState(0);
-  const [bootError,  setBootError]  = useState<string | null>(null);
+  const [appState,      setAppState]      = useState<AppState>('booting');
+  const [bootStep,      setBootStep]      = useState(0);
+  const [bootError,     setBootError]     = useState<string | null>(null);
+  const [nativeMissing, setNativeMissing] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -255,12 +276,28 @@ export default function App() {
         startNetworkListener();
 
         setBootStep(2);
-        await configureBackgroundSync();
+        // Step 2 is "DETECT HARDWARE P-256" — the native module is probed
+        // lazily on first key creation, so we just resolve immediately. The
+        // boot-step label is set to the static probe result above.
+        if (!isNativeP256Available()) {
+          setNativeMissing(
+            'NativeModules.SecureKeyModule is undefined. ' +
+            'On iOS: open ios/ZeroNetwork.xcworkspace, drag SecureKeyModule.swift and ' +
+            'SecureKeyModule.m into the ZeroNetwork target, ensure the Objective-C ' +
+            'Bridging Header is set, clean+rebuild. ' +
+            'On Android: confirm android/app/src/main/java/com/zeronetwork/securekey/' +
+            'SecureKeyPackage.kt is registered in MainApplication.kt and run a ' +
+            'Gradle clean rebuild.',
+          );
+        }
+        await new Promise(r => setTimeout(r, 200));
 
         setBootStep(3);
-        initModels()
-          .then(() => console.log('[Boot] Models ready'))
-          .catch(err => console.warn('[Boot] Model load warning:', err));
+        const mode = await loadAllModels().catch(err => {
+          console.warn('[Boot] Model load warning:', err);
+          return getInferenceMode();
+        });
+        console.log(`[Boot] Models ready (${mode} mode)`);
 
         setBootStep(4);
 
@@ -276,11 +313,18 @@ export default function App() {
   }, []);
 
   if (appState === 'booting' || appState === 'error') {
-    return <BootScreen currentStep={bootStep} error={bootError} />;
+    return (
+      <BootScreen
+        currentStep={bootStep}
+        error={bootError}
+        nativeMissing={nativeMissing}
+      />
+    );
   }
 
   return (
     <GestureHandlerRootView style={{flex: 1}}>
+      <FatalErrorBanner error={nativeMissing ?? ''} />
       <AppNavigator />
     </GestureHandlerRootView>
   );
@@ -355,4 +399,17 @@ const bs = StyleSheet.create({
 
   // Footer
   version: {position: 'absolute', bottom: 20, alignSelf: 'center', color: TEXT_FAINT, fontSize: 9, fontFamily: MONO, letterSpacing: 1},
+});
+
+const fatal = StyleSheet.create({
+  root: {marginTop: 20},
+  box: {
+    backgroundColor: '#1A0A0A',
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#7F1D1D',
+    padding: 16,
+  },
+  title: {color: '#F87171', fontSize: 13, fontWeight: '800', fontFamily: MONO, marginBottom: 6, letterSpacing: 1},
+  body:  {color: '#FCA5A5', fontSize: 11, fontFamily: MONO, lineHeight: 16, marginBottom: 4},
 });

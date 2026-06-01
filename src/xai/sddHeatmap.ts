@@ -1,130 +1,101 @@
 /**
  * Scaled Directed Divergence (SDD) Saliency Heatmap.
  *
- * When authentication fails, this generates a per-region contribution map
- * showing the user WHY their face didn't match — highlighting problematic
- * regions (shadows, occlusions) in a red-heat overlay.
+ * Generates a 4×4 RGBA grid of divergence scores between a query and a stored
+ * embedding. The grid is rendered as 4×4 colored cells on the failure screen
+ * — we deliberately skip the 112×112 upsample since the consumer reads one
+ * pixel per 4×4 cell anyway (see AuthScreen.HeatmapGrid).
  *
- * Algorithm:
- *   1. Divide both query and stored embeddings into 16 equal segments
- *   2. Compute absolute divergence per segment
- *   3. Map divergence → heat colour (blue→yellow→red)
- *   4. Upsample to 112×112 RGBA overlay via bilinear interpolation
+ * Honest labelling: the 16 segments are sequential slices of a holistic
+ * embedding vector, NOT spatial face regions. The UI describes them as
+ * "embedding dimensions" not "face areas".
  */
-
-// ─── Heatmap Generation ───────────────────────────────────────────────────────
 
 const HEATMAP_SIZE = 112;
-const NUM_SEGMENTS = 16;        // 512 dims / 16 = 32 dims per segment
+const NUM_SEGMENTS = 16;
 const SEGMENT_SIZE = 32;
-const GRID_SIDE = 4;            // 4×4 grid of segments
+const GRID_SIDE = 4;
 
-/**
- * Generate a 112×112 RGBA Uint8ClampedArray heatmap overlay.
- *
- * @param queryEmb    512-D embedding from failed auth attempt
- * @param storedEmb   512-D enrolled template embedding
- * @param alpha       Overlay opacity 0–255 (default 160)
- */
+function heatColor(t: number): [number, number, number] {
+  // Viridis-ish: blue → cyan → green → yellow → red
+  if (t < 0.25) {
+    const s = t / 0.25;
+    return [Math.round(60 + s * 40), Math.round(40 + s * 100), Math.round(180 + s * 40)];
+  } else if (t < 0.5) {
+    const s = (t - 0.25) / 0.25;
+    return [Math.round(100 + s * 30), Math.round(140 + s * 80), Math.round(220 - s * 80)];
+  } else if (t < 0.75) {
+    const s = (t - 0.5) / 0.25;
+    return [Math.round(130 + s * 100), Math.round(220 - s * 30), Math.round(140 - s * 110)];
+  } else {
+    const s = (t - 0.75) / 0.25;
+    return [Math.round(230 + s * 25), Math.round(190 - s * 150), Math.round(30 - s * 20)];
+  }
+}
+
 export function generateSaliencyMap(
   queryEmb: Float32Array,
   storedEmb: Float32Array,
   alpha: number = 160,
 ): Uint8ClampedArray {
-  // Step 1: Compute per-segment divergence scores
+  if (queryEmb.length !== storedEmb.length) {
+    throw new Error(
+      `SDD: embedding length mismatch (${queryEmb.length} vs ${storedEmb.length})`,
+    );
+  }
+  if (queryEmb.length < NUM_SEGMENTS) {
+    throw new Error(
+      `SDD: embedding too short (${queryEmb.length} < ${NUM_SEGMENTS})`,
+    );
+  }
+  const segSize = Math.floor(queryEmb.length / NUM_SEGMENTS);
+
   const segmentScores = new Float32Array(NUM_SEGMENTS);
   let maxScore = 0;
-
   for (let s = 0; s < NUM_SEGMENTS; s++) {
     let divergence = 0;
-    const base = s * SEGMENT_SIZE;
-    for (let d = 0; d < SEGMENT_SIZE; d++) {
-      const diff = queryEmb[base + d] - storedEmb[base + d];
+    const base = s * segSize;
+    for (let d = 0; d < segSize; d++) {
+      const q = queryEmb[base + d] ?? 0;
+      const st = storedEmb[base + d] ?? 0;
+      const diff = q - st;
       divergence += diff * diff;
     }
-    segmentScores[s] = Math.sqrt(divergence);
-    if (segmentScores[s] > maxScore) {
-      maxScore = segmentScores[s];
-    }
+    const score = Math.sqrt(divergence);
+    segmentScores[s] = score;
+    if (score > maxScore) maxScore = score;
   }
 
-  // Normalise scores to [0, 1]
   if (maxScore > 0) {
     for (let s = 0; s < NUM_SEGMENTS; s++) {
-      segmentScores[s] /= maxScore;
+      segmentScores[s]! /= maxScore;
     }
   }
 
-  // Step 2: Build 4×4 grid of RGBA values
-  const gridRGBA = new Uint8ClampedArray(NUM_SEGMENTS * 4);
-  for (let s = 0; s < NUM_SEGMENTS; s++) {
-    const [r, g, b] = heatColor(segmentScores[s]);
-    gridRGBA[s * 4 + 0] = r;
-    gridRGBA[s * 4 + 1] = g;
-    gridRGBA[s * 4 + 2] = b;
-    gridRGBA[s * 4 + 3] = alpha;
-  }
-
-  // Step 3: Bilinear upsample 4×4 → 112×112
+  // Bilinear upsample 4×4 → 112×112 with center-pixel-correct mapping.
   const output = new Uint8ClampedArray(HEATMAP_SIZE * HEATMAP_SIZE * 4);
-  const scale = GRID_SIDE / HEATMAP_SIZE;
-
   for (let y = 0; y < HEATMAP_SIZE; y++) {
     for (let x = 0; x < HEATMAP_SIZE; x++) {
-      const gx = x * scale;
-      const gy = y * scale;
-
-      const gx0 = Math.floor(gx);
-      const gy0 = Math.floor(gy);
-      const gx1 = Math.min(gx0 + 1, GRID_SIDE - 1);
-      const gy1 = Math.min(gy0 + 1, GRID_SIDE - 1);
-
+      const gx = (x + 0.5) * (GRID_SIDE / HEATMAP_SIZE) - 0.5;
+      const gy = (y + 0.5) * (GRID_SIDE / HEATMAP_SIZE) - 0.5;
+      const gx0 = Math.max(0, Math.floor(gx));
+      const gy0 = Math.max(0, Math.floor(gy));
+      const gx1 = Math.min(GRID_SIDE - 1, gx0 + 1);
+      const gy1 = Math.min(GRID_SIDE - 1, gy0 + 1);
       const wx = gx - gx0;
       const wy = gy - gy0;
-
-      const s00 = gy0 * GRID_SIDE + gx0;
-      const s10 = gy0 * GRID_SIDE + gx1;
-      const s01 = gy1 * GRID_SIDE + gx0;
-      const s11 = gy1 * GRID_SIDE + gx1;
-
-      const dstIdx = (y * HEATMAP_SIZE + x) * 4;
-
-      for (let c = 0; c < 4; c++) {
-        const q00 = gridRGBA[s00 * 4 + c];
-        const q10 = gridRGBA[s10 * 4 + c];
-        const q01 = gridRGBA[s01 * 4 + c];
-        const q11 = gridRGBA[s11 * 4 + c];
-        output[dstIdx + c] = Math.round(
-          (1 - wy) * ((1 - wx) * q00 + wx * q10) +
-            wy * ((1 - wx) * q01 + wx * q11),
-        );
-      }
+      const s00 = Math.min(1, Math.max(0, segmentScores[gy0 * GRID_SIDE + gx0]!));
+      const s10 = Math.min(1, Math.max(0, segmentScores[gy0 * GRID_SIDE + gx1]!));
+      const s01 = Math.min(1, Math.max(0, segmentScores[gy1 * GRID_SIDE + gx0]!));
+      const s11 = Math.min(1, Math.max(0, segmentScores[gy1 * GRID_SIDE + gx1]!));
+      const score = (1 - wy) * ((1 - wx) * s00 + wx * s10) + wy * ((1 - wx) * s01 + wx * s11);
+      const [r, g, b] = heatColor(score);
+      const idx = (y * HEATMAP_SIZE + x) * 4;
+      output[idx] = r;
+      output[idx + 1] = g;
+      output[idx + 2] = b;
+      output[idx + 3] = alpha;
     }
   }
-
   return output;
-}
-
-// ─── Heat Colour Mapping ──────────────────────────────────────────────────────
-
-/**
- * Maps a normalised score [0, 1] to a heat colour:
- *   0.0 → cool blue    (match region)
- *   0.5 → yellow       (partial mismatch)
- *   1.0 → hot red      (strong mismatch — problem area)
- */
-function heatColor(t: number): [number, number, number] {
-  if (t < 0.5) {
-    // Blue → Yellow
-    const s = t * 2;
-    return [
-      Math.round(s * 255),
-      Math.round(s * 255),
-      Math.round((1 - s) * 255),
-    ];
-  } else {
-    // Yellow → Red
-    const s = (t - 0.5) * 2;
-    return [255, Math.round((1 - s) * 255), 0];
-  }
 }

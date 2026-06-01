@@ -20,6 +20,11 @@ export function laplacianVariance(
   width: number,
   height: number,
 ): number {
+  // Guard: need at least a 3×3 frame for the Laplacian kernel to have neighbours.
+  if (width < 3 || height < 3 || pixels.length < width * height * 3) {
+    return 0;
+  }
+
   // Convert RGB to grayscale first
   const gray = new Float32Array(width * height);
   for (let i = 0; i < width * height; i++) {
@@ -125,7 +130,7 @@ export function applyCLAHE(
   // Step 2: Build per-tile histograms and LUTs
   const tileW = Math.ceil(width / tileSize);
   const tileH = Math.ceil(height / tileSize);
-  const tileArea = tileW * tileH;
+  const tileArea = Math.max(1, tileW * tileH);
   const clipLimitAbs = Math.max(1, Math.round(clipLimit * tileArea / 256));
 
   // LUT storage: [tileY][tileX][256]
@@ -141,43 +146,54 @@ export function applyCLAHE(
       const y0 = ty * tileH;
       const x1 = Math.min(x0 + tileW, width);
       const y1 = Math.min(y0 + tileH, height);
+      const actualArea = (x1 - x0) * (y1 - y0);
+
+      // Guard: empty tile (e.g. tileSize > image dimension). Leave the
+      // default identity LUT in place so bilinear interpolation is benign.
+      if (actualArea === 0) {
+        for (let v = 0; v < 256; v++) luts[ty]![tx]![v] = v;
+        continue;
+      }
 
       // Build histogram
       for (let y = y0; y < y1; y++) {
         for (let x = x0; x < x1; x++) {
-          hist[Y[y * width + x]]++;
+          hist[Y[y * width + x]!]++;
         }
       }
 
       // Clip and redistribute
       let excess = 0;
       for (let v = 0; v < 256; v++) {
-        if (hist[v] > clipLimitAbs) {
-          excess += hist[v] - clipLimitAbs;
+        if (hist[v]! > clipLimitAbs) {
+          excess += hist[v]! - clipLimitAbs;
           hist[v] = clipLimitAbs;
         }
       }
       const redistPerBin = Math.floor(excess / 256);
       let residual = excess - redistPerBin * 256;
       for (let v = 0; v < 256; v++) {
-        hist[v] += redistPerBin;
+        hist[v] = hist[v]! + redistPerBin;
         if (residual > 0) {
-          hist[v]++;
+          hist[v] = hist[v]! + 1;
           residual--;
         }
       }
 
       // Build CDF → LUT
-      const actualArea = (x1 - x0) * (y1 - y0);
-      let cdf = 0;
       let cdfMin = -1;
-      const lut = luts[ty][tx];
+      let cdfAcc = 0;
       for (let v = 0; v < 256; v++) {
-        cdf += hist[v];
-        if (cdfMin < 0 && hist[v] > 0) cdfMin = cdf;
-        lut[v] = Math.round(
-          ((cdf - cdfMin) / (actualArea - cdfMin + 1)) * 255,
-        );
+        cdfAcc += hist[v]!;
+        if (cdfMin < 0 && hist[v]! > 0) cdfMin = cdfAcc;
+      }
+      const safeDenom = Math.max(1, actualArea - Math.max(0, cdfMin));
+      const offset = cdfMin < 0 ? 0 : cdfMin;
+      let cdf = 0;
+      const lut = luts[ty]![tx]!;
+      for (let v = 0; v < 256; v++) {
+        cdf += hist[v]!;
+        lut[v] = Math.round(((cdf - offset) / safeDenom) * 255);
       }
     }
   }

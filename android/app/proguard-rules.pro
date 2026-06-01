@@ -66,6 +66,22 @@
 -keep class com.margelo.nitro.** { *; }
 -dontwarn com.margelo.nitro.**
 
+# ── Google ML Kit (face detector) ─────────────────────────────────
+-keep class com.google.mlkit.** { *; }
+-keep class com.google.android.gms.vision.** { *; }
+-keep class com.google.android.gms.internal.mlkit_vision_face.** { *; }
+-dontwarn com.google.mlkit.**
+-keepclassmembers class com.google.mlkit.vision.face.** { *; }
+
+# ── react-native-fast-tflite ──────────────────────────────────────
+-keep class com.rnkit.fasttflite.** { *; }
+-keep class org.tensorflow.lite.gpu.** { *; }
+-dontwarn org.tensorflow.lite.gpu.**
+
+# ── react-native-nitro-image ──────────────────────────────────────
+-keep class com.margelo.nitro.image.** { *; }
+-dontwarn com.margelo.nitro.image.**
+
 # ── Keep JavaScript interfaces (JSI) ──────────────────────────────
 -keepclassmembers class * {
     @com.facebook.react.bridge.ReactMethod *;
