@@ -35,14 +35,15 @@ function sha256(bytes: Uint8Array): Uint8Array {
   ]);
 
   const bitLen = bytes.length * 8;
-  // Pad
-  const withOne = new Uint8Array(bytes.length + 1);
-  withOne.set(bytes);
-  withOne[bytes.length] = 0x80;
-
-  let padLen = ((withOne.length + 8 + 63) & ~63) - bytes.length - 1;
-  const padded = new Uint8Array(bytes.length + 1 + padLen + 8);
-  padded.set(withOne);
+  // SHA-256 padding per FIPS 180-4 §5.1.1:
+  //   input || 0x80 || zeros || 64-bit big-endian bit length
+  // Total padded length must be a multiple of 64. The minimum number of
+  // zero bytes is 0 (when |input|+1+8 is already aligned), the maximum is 63.
+  const paddedLen = ((bytes.length + 9 + 63) >>> 6) << 6; // ceil((n+9)/64)*64
+  const padLen = paddedLen - bytes.length - 1 - 8;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
   // Append length as 64-bit big-endian
   // JavaScript numbers are 53-bit; bitLen is bytes * 8 (safe for any file)
   const hi = Math.floor(bitLen / 0x100000000);
@@ -115,6 +116,16 @@ export function sha256Hex(input: Uint8Array | string): string {
     hex += digest[i].toString(16).padStart(2, '0');
   }
   return hex;
+}
+
+/**
+ * SHA-256 returning the raw 32-byte digest. Use this when the caller
+ * needs the bytes (e.g. for HMAC chaining) — equivalent to
+ * `hexToBytes(sha256Hex(input))` but skips the hex round-trip.
+ */
+export function sha256Bytes(input: Uint8Array | string): Uint8Array {
+  const data = typeof input === 'string' ? new TextEncoder().encode(input) : input;
+  return sha256(data);
 }
 
 /**

@@ -1,5 +1,5 @@
 import { generateSaliencyMap } from '../src/xai/sddHeatmap';
-import { generateChallengeState, evaluateLivenessFrame, CHALLENGE_INSTRUCTIONS, resetLivenessSession } from '../src/liveness/activeLiveness';
+import { generateChallengeState, evaluateLivenessFrame, CHALLENGE_INSTRUCTIONS } from '../src/liveness/activeLiveness';
 
 describe('ZeroNetwork — Core Security Module Tests', () => {
 
@@ -60,31 +60,65 @@ describe('ZeroNetwork — Core Security Module Tests', () => {
     // Force first challenge to be smile
     state.challenges = ['smile', 'blink_left'];
     state.completed = [false, false];
+    state.smileOpenCount = 0;
+    state.smileClosedCount = 0;
 
-    const landmarks = {
-      smilingProbability: 0.85, // Above 0.7 threshold
+    // 3 neutral frames first to satisfy the multi-frame precondition.
+    const neutral = {
+      smilingProbability: 0.05, // Below SMILE_NEUTRAL_THRESHOLD (0.2)
       leftEyeOpenProbability: 1,
       rightEyeOpenProbability: 1,
       pitchAngle: 0,
     };
+    let s = state;
+    for (let i = 0; i < 3; i++) {
+      s = evaluateLivenessFrame(neutral, s).state;
+    }
+    expect(s.smileOpenCount).toBe(3);
 
-    const result = evaluateLivenessFrame(landmarks, state);
-    expect(result.state.completed[0]).toBe(true); // Smile completed
+    // Then a smile frame (>= SMILE_THRESHOLD = 0.7).
+    const smiling = {
+      smilingProbability: 0.85,
+      leftEyeOpenProbability: 1,
+      rightEyeOpenProbability: 1,
+      pitchAngle: 0,
+    };
+    const result = evaluateLivenessFrame(smiling, s);
+    expect(result.state.completed[0]).toBe(true);
   });
 
   test('evaluateLivenessFrame detects blink challenge completion', () => {
     const state = generateChallengeState();
     state.challenges = ['blink_left', 'smile'];
     state.completed = [false, false];
+    state.blinkPhase = 'idle';
 
-    const landmarks = {
+    // UI "left" = subject's right → use rightEyeOpenProbability.
+    const open = {
       smilingProbability: 0,
-      leftEyeOpenProbability: 0.1, // Below 0.35 threshold
+      leftEyeOpenProbability: 1,
       rightEyeOpenProbability: 1,
       pitchAngle: 0,
     };
+    const s1 = evaluateLivenessFrame(open, state).state;
+    expect(s1.blinkPhase).toBe('open');
 
-    const result = evaluateLivenessFrame(landmarks, state);
+    const closed = {
+      smilingProbability: 0,
+      leftEyeOpenProbability: 1,
+      rightEyeOpenProbability: 0.1, // Below BLINK_CLOSED (0.25)
+      pitchAngle: 0,
+    };
+    const s2 = evaluateLivenessFrame(closed, s1).state;
+    expect(s2.blinkPhase).toBe('closed');
+
+    const reopened = {
+      smilingProbability: 0,
+      leftEyeOpenProbability: 1,
+      rightEyeOpenProbability: 1,
+      pitchAngle: 0,
+    };
+    const result = evaluateLivenessFrame(reopened, s2);
     expect(result.state.completed[0]).toBe(true);
   });
 
@@ -104,31 +138,35 @@ describe('ZeroNetwork — Core Security Module Tests', () => {
   });
 
   test('evaluateLivenessFrame signals allPassed when both challenges complete', () => {
-    resetLivenessSession();
     const state = generateChallengeState();
     state.challenges = ['smile', 'nod'];
     state.completed = [true, false]; // First already done
+    state.pitchWindow = [];
+    state.nodBasePitch = undefined;
 
-    const landmarks1 = {
+    // Feed 8+ stable frames at pitch=0 to set the nod baseline.
+    const stable = {
       smilingProbability: 0,
       leftEyeOpenProbability: 1,
       rightEyeOpenProbability: 1,
       pitchAngle: 0,
     };
+    let s = state;
+    for (let i = 0; i < 10; i++) {
+      s = evaluateLivenessFrame(stable, s).state;
+    }
+    expect(s.nodBasePitch).toBeDefined();
 
-    const res1 = evaluateLivenessFrame(landmarks1, state);
-    expect(res1.state.completed[1]).toBe(false);
-
-    const landmarks2 = {
+    // Now deliver a nod (delta >= NOD_DELTA_DEG = 10).
+    const nod = {
       smilingProbability: 0,
       leftEyeOpenProbability: 1,
       rightEyeOpenProbability: 1,
-      pitchAngle: 12, // Delta of 12 (>= 10 threshold)
+      pitchAngle: 12,
     };
-
-    const res2 = evaluateLivenessFrame(landmarks2, res1.state);
-    expect(res2.state.completed[1]).toBe(true);
-    expect(res2.allPassed).toBe(true);
+    const result = evaluateLivenessFrame(nod, s);
+    expect(result.state.completed[1]).toBe(true);
+    expect(result.allPassed).toBe(true);
   });
 
   test('Challenge randomization provides non-deterministic ordering', () => {

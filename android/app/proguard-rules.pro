@@ -89,3 +89,12 @@
 -keepclassmembers class * {
     @com.facebook.react.uimanager.annotations.ReactProp *;
 }
+
+# ── SecureKey custom native module (P-256) ────────────────────────
+# The class is reflectively instantiated by ReactPackage, so R8 must
+# preserve its name and members.
+-keep class com.zeronetwork.securekey.** { *; }
+-dontwarn com.zeronetwork.securekey.**
+
+# MainApplication is reflectively instantiated by the Android framework.
+-keep class com.zeronetwork.MainApplication { *; }

@@ -34,8 +34,6 @@
 		<key>NSAllowsLocalNetworking</key>
 		<true/>
 	</dict>
-	<key>NSLocationWhenInUseUsageDescription</key>
-	<string></string>
 	<!-- VisionCamera: front camera for face recognition and liveness -->
 	<key>NSCameraUsageDescription</key>
 	<string>Zero Network uses your camera to verify your identity offline using facial recognition and liveness detection.</string>

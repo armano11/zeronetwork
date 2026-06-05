@@ -384,9 +384,10 @@ def main() -> int:
     )
     parser.add_argument(
         "--quant",
-        default="float16",
+        default="float32",
         choices=["float32", "float16", "int8"],
-        help="Quantisation for EdgeFace TFLite (default: float16 for <20MB rubric).",
+        help="Quantisation for EdgeFace TFLite (default: float32 to match modelManifest.ts). "
+             "Use float16 only if you also update modelManifest.ts input/output dtype.",
     )
     parser.add_argument(
         "--install",

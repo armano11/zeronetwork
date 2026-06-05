@@ -23,14 +23,9 @@
  * be re-registered in 30 seconds.
  */
 
-// DEV-ONLY destructive reset. Safe on fresh install; nukes the schema on
-// any prior install. Re-enrolled users start with a clean slate.
-export const DROP_ENROLLED_USERS_TABLE = `
-  DROP TABLE IF EXISTS enrolled_users;
-`;
-export const DROP_AUTH_LOGS_TABLE = `
-  DROP TABLE IF EXISTS auth_logs;
-`;
+// Migration version tracking
+export const PRAGMA_USER_VERSION = `PRAGMA user_version;`;
+export const SET_USER_VERSION = `PRAGMA user_version = 1;`;
 
 export const CREATE_ENROLLED_USERS_TABLE = `
   CREATE TABLE IF NOT EXISTS enrolled_users (
@@ -79,8 +74,11 @@ export const CREATE_USER_LOG_INDEX = `
   CREATE INDEX IF NOT EXISTS idx_auth_logs_user ON auth_logs(user_id);
 `;
 
+export const DROP_ENROLLED_USERS_TABLE = `DROP TABLE IF EXISTS enrolled_users;`;
+export const DROP_AUTH_LOGS_TABLE = `DROP TABLE IF EXISTS auth_logs;`;
+
 export const ALL_SCHEMA_STATEMENTS = [
-  // 0-1: destructive reset (dev only)
+  // 0-1: destructive reset (dev only — replace with versioned migration for production)
   DROP_ENROLLED_USERS_TABLE,
   DROP_AUTH_LOGS_TABLE,
   // 2-3: canonical tables
@@ -91,4 +89,10 @@ export const ALL_SCHEMA_STATEMENTS = [
   CREATE_USER_INDEX,
   CREATE_TIMESTAMP_INDEX,
   CREATE_USER_LOG_INDEX,
+];
+
+/** DEV-ONLY emergency destructive reset. NEVER use in production. */
+export const DESTRUCTIVE_RESET_STATEMENTS = [
+  `DROP TABLE IF EXISTS enrolled_users;`,
+  `DROP TABLE IF EXISTS auth_logs;`,
 ];

@@ -25,7 +25,7 @@
  */
 
 import {NativeModules, Platform} from 'react-native';
-import {bytesToBase64, bytesToHex} from './encoding';
+import {base64ToBytes, bytesToBase64, bytesToHex} from './encoding';
 
 export interface P256PublicKey {
   /** SEC1-encoded uncompressed public key (65 bytes starting with 0x04). */
@@ -120,31 +120,28 @@ export async function hardwareLabel(userId?: string): Promise<string> {
 }
 
 export async function deleteKey(userId: string): Promise<boolean> {
-  if (!Native) return false;
-  try {
-    return await Native.deleteKey(userId);
-  } catch {
-    return false;
+  if (!Native) {
+    throw new Error(
+      'Native P-256 module is not linked. deleteKey cannot run. (see docs/SECURITY.md)',
+    );
   }
+  return await Native.deleteKey(userId);
 }
 
 export async function getKeyId(userId: string): Promise<number> {
-  if (!Native) return 0;
-  try {
-    return await Native.getKeyId(userId);
-  } catch {
-    return 0;
+  if (!Native) {
+    throw new Error(
+      'Native P-256 module is not linked. getKeyId cannot run. (see docs/SECURITY.md)',
+    );
   }
+  return await Native.getKeyId(userId);
 }
 
 function base64ToBytesSafe(b64: string): Uint8Array {
-  if (!b64) return new Uint8Array(0);
-  try {
-    const {base64ToBytes} = require('./encoding');
-    return base64ToBytes(b64);
-  } catch {
-    return new Uint8Array(0);
+  if (!b64) {
+    throw new Error('base64ToBytesSafe: empty input from native module');
   }
+  return base64ToBytes(b64);
 }
 
 // Re-export commonly used helpers

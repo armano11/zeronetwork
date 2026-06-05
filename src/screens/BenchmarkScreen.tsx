@@ -7,7 +7,7 @@
 import React, {useCallback, useRef, useState} from 'react';
 import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, ScrollView, ActivityIndicator, Platform, Animated, StatusBar, Alert, Image} from 'react-native';
 import {useNavigation} from '@react-navigation/native';
-import {runTTAEnsemble, runPassiveLiveness, resize112to80, getInferenceMode} from '../ai/inference';
+import {runTTAEnsemble, runPassiveLiveness, getInferenceMode} from '../ai/inference';
 import {findBestMatch, l2Normalize} from '../ai/matching';
 import {EDGEFACE, MINIFAS, EMBEDDING_DIM} from '../ai/modelManifest';
 import {hardwareLabel, isNativeP256Available} from '../security/secureKeyNative';
@@ -22,13 +22,10 @@ interface BenchmarkResult {
   unit: string;
 }
 
-function resolveAssetSize(asset: number | {uri: string} | null): number {
+function resolveAssetSize(asset: number | {url: string} | null): number {
   if (!asset) return 0;
-  if (typeof asset === 'object') {
-    const resolved = Image.resolveAssetSource(asset);
-    return (resolved as any)?.fileSize ?? 0;
-  }
-  return 0;
+  const resolved = Image.resolveAssetSource(asset as number);
+  return (resolved as any)?.fileSize ?? 0;
 }
 
 export default function BenchmarkScreen() {
@@ -77,7 +74,7 @@ export default function BenchmarkScreen() {
       out.push({label: 'Single Embedding Inference',   value: singleMs, target: '< 200', passed: parseFloat(singleMs) < 200, unit: 'ms'});
       out.push({label: 'TTA Ensemble (3× augmentations)', value: ttaMs, target: '< 650', passed: parseFloat(ttaMs) < 650,    unit: 'ms'});
 
-      const pixels80 = resize112to80(dummyPixels);
+      const pixels80 = new Uint8Array(80 * 80 * 3);
       const t3 = performance.now();
       await runPassiveLiveness(pixels80);
       const t4 = performance.now();
@@ -158,7 +155,7 @@ export default function BenchmarkScreen() {
           </View>
           <View style={s.hwDivider} />
           <Text style={s.hwSub}>Platform: {Platform.OS.toUpperCase()}</Text>
-          <Text style={s.hwSub}>EdgeFace: {EDGEFACE.useRealModel ? 'configured' : 'demo (synthetic)'} · MiniFAS: {MINIFAS.useRealModel ? 'configured' : 'demo (variance-based)'}</Text>
+          <Text style={s.hwSub}>EdgeFace-XXS: {EDGEFACE.useRealModel ? 'configured' : 'demo (synthetic)'} · MiniFAS: {MINIFAS.useRealModel ? 'configured' : 'demo (variance-based)'}</Text>
           <Text style={s.hwSub}>Embedding dim: {EMBEDDING_DIM}D</Text>
         </View>
 

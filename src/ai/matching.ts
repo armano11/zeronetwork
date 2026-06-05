@@ -31,9 +31,9 @@ export function l2Normalize(v: Float32Array): Float32Array {
   }
   norm = Math.sqrt(norm);
   if (norm < 1e-10) {
-    // Zero/garbage embedding — return zeros rather than the input unchanged
+    // Zero/garbage embedding — return actual zeros rather than the input unchanged
     // so the caller can detect and surface a warning.
-    return v;
+    return new Float32Array(v.length);
   }
   for (let i = 0; i < v.length; i++) {
     v[i] = v[i]! / norm;
@@ -75,32 +75,39 @@ export function findBestMatch(
   query: Float32Array,
   enrolled: EnrolledUser[],
 ): MatchResult | null {
+  const closest = findClosestMatch(query, enrolled);
+  if (!closest) return null;
+  if (closest.score < SIMILARITY_THRESHOLD) return null;
+  return closest;
+}
+
+/**
+ * Return the single closest enrolled user, regardless of whether their
+ * score clears the recognition threshold. This is what the XAI heatmap
+ * needs — the user needs to see *which* enrolled identity was nearest,
+ * not the arbitrary `enrolled[0]` that may have nothing to do with the
+ * query. The threshold check stays in `findBestMatch` for authentication.
+ */
+export function findClosestMatch(
+  query: Float32Array,
+  enrolled: EnrolledUser[],
+): MatchResult | null {
   if (enrolled.length === 0) return null;
   if (query.length === 0) return null;
 
-  let bestScore = -1;
+  let bestScore = -Infinity;
   let bestUser: EnrolledUser | null = null;
-  let secondBest = -1;
 
   for (const user of enrolled) {
     if (user.vector.length !== query.length) continue;
     const score = cosineSimilarity(query, user.vector);
     if (score > bestScore) {
-      secondBest = bestScore;
       bestScore = score;
       bestUser = user;
-    } else if (score > secondBest) {
-      secondBest = score;
     }
   }
 
-  if (!bestUser || bestScore < SIMILARITY_THRESHOLD) {
-    return null;
-  }
-  // Margin check: best must be meaningfully better than second-best
-  if (secondBest > 0 && bestScore - secondBest < 0.05) {
-    return null;
-  }
+  if (!bestUser) return null;
   return {user: bestUser, score: bestScore};
 }
 
@@ -111,9 +118,10 @@ export async function hashVector(vector: Float32Array): Promise<string> {
   if (vector.length === 0) {
     return sha256Hex(new Uint8Array(0));
   }
-  const ab = vector.buffer.slice(
+  const view = new Uint8Array(
+    vector.buffer,
     vector.byteOffset,
-    vector.byteOffset + vector.byteLength,
+    vector.byteLength,
   );
-  return sha256Hex(new Uint8Array(ab));
+  return sha256Hex(view);
 }

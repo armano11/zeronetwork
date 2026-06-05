@@ -7,10 +7,11 @@ import React, {useEffect, useRef} from 'react';
 import {
   Pressable,
   Animated,
+  StyleSheet,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
-import {T} from '../theme';
+// Theme import reserved for future theming
 
 type ShimmerButtonProps = {
   onPress?: () => void;
@@ -27,23 +28,26 @@ export function ShimmerButton({
   children,
   activeOpacity = 0.85,
 }: ShimmerButtonProps) {
-  const borderShimmer = useRef(new Animated.Value(0)).current;
+  const shimmer = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     const anim = Animated.loop(
-      Animated.timing(borderShimmer, {
+      Animated.timing(shimmer, {
         toValue: 1,
         duration: 3000,
-        useNativeDriver: false,
+        useNativeDriver: true,
+        isInteraction: false,
       }),
     );
     anim.start();
     return () => anim.stop();
-  }, [borderShimmer]);
+  }, [shimmer]);
 
-  const buttonBorderColor = borderShimmer.interpolate({
+  // Native-driver-friendly: animate opacity of a shimmer overlay
+  // instead of borderColor (which does not support native driver).
+  const shimmerOpacity = shimmer.interpolate({
     inputRange: [0, 0.33, 0.66, 1],
-    outputRange: [T.purple, '#A855F7', '#6366F1', T.purple],
+    outputRange: [0.6, 1.0, 0.6, 0.6],
   });
 
   return (
@@ -52,11 +56,20 @@ export function ShimmerButton({
         <Animated.View
           style={[
             style,
-            {
-              borderColor: buttonBorderColor,
-              opacity: pressed ? activeOpacity : 1,
-            },
+            { opacity: pressed ? activeOpacity : 1 },
           ]}>
+          <Animated.View
+            style={[
+              StyleSheet.absoluteFill,
+              {
+                borderWidth: (style as any)?.borderWidth ?? 1,
+                borderColor: '#A855F7',
+                borderRadius: (style as any)?.borderRadius ?? 16,
+                opacity: shimmerOpacity,
+              },
+            ]}
+            pointerEvents="none"
+          />
           {children}
         </Animated.View>
       )}

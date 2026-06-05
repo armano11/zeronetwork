@@ -12,13 +12,14 @@ import {
   Easing,
   Platform,
   StatusBar,
+  Image,
 } from 'react-native';
 import {GestureHandlerRootView} from 'react-native-gesture-handler';
 
 import {initDB} from './src/database/db';
 import {loadAllModels, getInferenceMode} from './src/ai/inference';
-import {isNativeP256Available, hardwareLabel} from './src/security/secureKeyNative';
-import {startNetworkListener} from './src/sync/networkListener';
+import {isNativeP256Available} from './src/security/secureKeyNative';
+import {startNetworkListener, stopNetworkListener} from './src/sync/networkListener';
 import AppNavigator from './src/navigation/AppNavigator';
 
 // ── Boot sequence steps ───────────────────────────────────────────────────────
@@ -45,7 +46,6 @@ function TypewriterLine({
   done: boolean;
 }) {
   const [displayed, setDisplayed] = useState('');
-  const [cursorVisible, setCursorVisible] = useState(true);
   const cursorAnim = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
@@ -111,29 +111,37 @@ function BootScreen({currentStep, error, nativeMissing}: {currentStep: number; e
 
   // Logo entrance
   useEffect(() => {
-    Animated.parallel([
+    const anim = Animated.parallel([
       Animated.spring(logoScale,   {toValue: 1, tension: 60, friction: 8, useNativeDriver: true}),
       Animated.timing(logoOpacity, {toValue: 1, duration: 500, useNativeDriver: true}),
-    ]).start();
+    ]);
+    anim.start();
+    return () => anim.stop();
   }, [logoOpacity, logoScale]);
 
   // Animate bar on step advance
   useEffect(() => {
+    const anims: Animated.CompositeAnimation[] = [];
     if (currentStep < BOOT_STEPS.length) {
-      Animated.timing(barWidths[currentStep], {
+      anims.push(Animated.timing(barWidths[currentStep], {
         toValue: 1,
         duration: 600,
         easing: Easing.out(Easing.cubic),
         useNativeDriver: false,
-      }).start();
+      }));
     }
     if (currentStep >= BOOT_STEPS.length - 1) {
-      Animated.timing(onlineOpacity, {
+      anims.push(Animated.timing(onlineOpacity, {
         toValue: 1,
         duration: 800,
         delay: 300,
         useNativeDriver: true,
-      }).start();
+      }));
+    }
+    if (anims.length) {
+      const composite = Animated.parallel(anims);
+      composite.start();
+      return () => composite.stop();
     }
   }, [currentStep, barWidths, onlineOpacity]);
 
@@ -141,22 +149,12 @@ function BootScreen({currentStep, error, nativeMissing}: {currentStep: number; e
     <View style={bs.root}>
       {/* Background grid dots */}
       <View style={StyleSheet.absoluteFill} pointerEvents="none">
-        {Array.from({length: 14}, (_, i) =>
-          Array.from({length: 22}, (_, j) => (
-            <View
-              key={`${i}-${j}`}
-              style={{
-                position: 'absolute',
-                left: i * 26 + 8,
-                top: j * 30 + 8,
-                width: 2,
-                height: 2,
-                borderRadius: 1,
-                backgroundColor: 'rgba(139,92,246,0.08)',
-              }}
-            />
-          ))
-        )}
+        <Image 
+          source={{uri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAuSURBVFhH7cExAQAAAMKg9U9tCy8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4F0NdAABo1g0XQAAAABJRU5ErkJggg=='}} 
+          style={StyleSheet.absoluteFill}
+          resizeMode="repeat" 
+          opacity={0.08}
+        />
       </View>
 
       {/* Logo glyph */}
@@ -267,18 +265,18 @@ export default function App() {
   const [nativeMissing, setNativeMissing] = useState<string | null>(null);
 
   useEffect(() => {
+    let mounted = true;
     (async () => {
       try {
         setBootStep(0);
         await initDB();
+        if (!mounted) return;
 
         setBootStep(1);
         startNetworkListener();
 
+        if (!mounted) return;
         setBootStep(2);
-        // Step 2 is "DETECT HARDWARE P-256" — the native module is probed
-        // lazily on first key creation, so we just resolve immediately. The
-        // boot-step label is set to the static probe result above.
         if (!isNativeP256Available()) {
           setNativeMissing(
             'NativeModules.SecureKeyModule is undefined. ' +
@@ -292,6 +290,7 @@ export default function App() {
         }
         await new Promise(r => setTimeout(r, 200));
 
+        if (!mounted) return;
         setBootStep(3);
         const mode = await loadAllModels().catch(err => {
           console.warn('[Boot] Model load warning:', err);
@@ -299,17 +298,23 @@ export default function App() {
         });
         console.log(`[Boot] Models ready (${mode} mode)`);
 
+        if (!mounted) return;
         setBootStep(4);
 
-        // Brief pause so the "SYSTEM ONLINE" animation is visible
-        await new Promise(r => setTimeout(r, 1200));
+        await new Promise(r => setTimeout(r, 600));
+        if (!mounted) return;
         setAppState('ready');
       } catch (err: any) {
+        if (!mounted) return;
         console.error('[Boot] Fatal:', err);
         setBootError(err?.message ?? 'Startup failed');
         setAppState('error');
       }
     })();
+    return () => {
+      mounted = false;
+      stopNetworkListener();
+    };
   }, []);
 
   if (appState === 'booting' || appState === 'error') {
@@ -322,9 +327,22 @@ export default function App() {
     );
   }
 
+  // Fail-closed: if the native P-256 module is not linked, do NOT
+  // mount the navigator. Every auth / enroll flow would crash on the
+  // missing bridge; better to make the failure obvious and prevent
+  // the user from attempting to enroll a key that can never sign.
+  if (nativeMissing) {
+    return (
+      <GestureHandlerRootView style={{flex: 1, backgroundColor: '#07070C'}}>
+        <View style={{flex: 1, justifyContent: 'center', padding: 24}}>
+          <FatalErrorBanner error={nativeMissing} />
+        </View>
+      </GestureHandlerRootView>
+    );
+  }
+
   return (
     <GestureHandlerRootView style={{flex: 1}}>
-      <FatalErrorBanner error={nativeMissing ?? ''} />
       <AppNavigator />
     </GestureHandlerRootView>
   );
@@ -338,7 +356,7 @@ const TEXT        = '#E8E8F0';
 const TEXT_MUTED  = '#52526A';
 const TEXT_FAINT  = '#2D2D3A';
 const BG          = '#07070C';
-const SURFACE     = '#0F0F18';
+// const SURFACE = '#0F0F18'; // reserved for future UI surfaces
 const BORDER      = '#1E1E2E';
 const MONO = 'monospace';
 

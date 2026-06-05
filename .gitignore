@@ -93,3 +93,10 @@ rn_config.json
 .env
 .env.local
 .env.*.local
+
+# Temporary files
+tmp_apk/
+tmp_commit.ts
+tmp_original.ts
+patch.kt
+log*.txt

@@ -39,12 +39,12 @@ react {
     //   The entry file for bundle generation. Default is 'index.android.js' or 'index.js'
     // entryFile = file("../js/MyApplication.android.js")
     //
-    //   A list of extra flags to pass to the 'bundle' commands.
+    //   A list of extra flags to pass to the `bundle` commands.
     //   See https://github.com/react-native-community/cli/blob/main/docs/commands.md#bundle
     // extraPackagerArgs = []
 
     /* Hermes Commands */
-    //   The hermes compiler command to run. By default it is 'hermesc'
+    //   The hermes compiler command to run. By default it is `hermesc`
     // hermesCommand = "$rootDir/my-custom-hermesc/bin/hermesc"
     //
     //   The list of flags to pass to the Hermes compiler. By default is "-O", "-output-source-map"
@@ -85,7 +85,9 @@ android {
         versionCode 1
         versionName "1.0"
         ndk {
-            abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
+            // armeabi-v7a disabled on Windows due to MAX_PATH during CMake codegen.
+            // x86_64 is emulator-only; release builds target real phones (arm64).
+            abiFilters "arm64-v8a"
         }
     }
 
@@ -123,8 +125,19 @@ android {
     }
     packagingOptions {
         jniLibs {
-            useLegacyPackaging = false
+            // true = compress native libs in APK (smaller download)
+            // false = store uncompressed (faster install, larger APK)
+            useLegacyPackaging = true
         }
+        // ML Kit face-detector bundles landmark/contour models we don't use
+        // because runLandmarks=false. Exclude them from the APK.
+        excludes += [
+            "assets/models_bundled/contours.tfl",
+            "assets/models_bundled/LMprec_600.emd",
+            "assets/models_bundled/BCLjoy_200.emd",
+            "assets/models_bundled/BCLlefteyeclosed_200.emd",
+            "assets/models_bundled/BCLrighteyeclosed_200.emd",
+        ]
     }
 
     aaptOptions {

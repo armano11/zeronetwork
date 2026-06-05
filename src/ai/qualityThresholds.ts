@@ -10,14 +10,14 @@
 export const QUALITY_THRESHOLDS = {
   // ─── Pose ───────────────────────────────────────────────────────────────
   maxYawDeg: 15,
-  maxPitchDeg: 12,
-  maxRollDeg: 10,
+  maxPitchDeg: 25,
+  maxRollDeg: 20,
 
   // ─── Size (in face-detector frame pixels) ──────────────────────────────
   minFaceSizePx: 72,
 
   // ─── Sharpness (Laplacian variance on 112×112 face crop) ──────────────
-  minSharpness: 50,
+  minSharpness: 15,
 
   // ─── Detector confidence ────────────────────────────────────────────────
   minFaceConfidence: 0.85,

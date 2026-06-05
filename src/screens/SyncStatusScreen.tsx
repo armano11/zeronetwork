@@ -6,7 +6,7 @@ import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, ActivityIndicato
 import {useFocusEffect, useNavigation} from '@react-navigation/native';
 import NetInfo from '@react-native-community/netinfo';
 import {getPendingCount} from '../database/db';
-import {syncPendingLogs} from '../sync/syncEngine';
+import {syncPendingLogs, SYNC_ENDPOINT} from '../sync/syncEngine';
 import {T} from '../theme';
 import {ShimmerButton} from '../components/ShimmerButton';
 
@@ -124,7 +124,7 @@ export default function SyncStatusScreen() {
           <View style={s.terminalBody}>
             <Text style={s.termLine}><Text style={s.termKeyword}>$</Text> zero-sync daemon --init</Text>
             <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> Initializing secure tunnel connection...</Text>
-            <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> Datalake: <Text style={s.termString}>"https://datalake.zero.network/v3"</Text></Text>
+            <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> Datalake: <Text style={s.termString}>"{SYNC_ENDPOINT}"</Text></Text>
             <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> Protocol: <Text style={s.termKeyword}>HTTPS/TLS1.3 (ECDHE-ECDSA-AES128-GCM)</Text></Text>
             <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> Mode: <Text style={s.termSuccess}>Idempotent Queue</Text></Text>
             <Text style={s.termLine}><Text style={s.termMeta}>[SYS]</Text> -----------------------------------------</Text>

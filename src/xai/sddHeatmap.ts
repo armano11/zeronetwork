@@ -17,13 +17,13 @@ const SEGMENT_SIZE = 32;
 const GRID_SIDE = 4;
 
 function heatColor(t: number): [number, number, number] {
-  // Viridis-ish: blue → cyan → green → yellow → red
+  // Viridis-ish: dark blue (no heat) → blue → cyan → green → yellow → red
   if (t < 0.25) {
     const s = t / 0.25;
-    return [Math.round(60 + s * 40), Math.round(40 + s * 100), Math.round(180 + s * 40)];
+    return [Math.round(s * 100), Math.round(20 + s * 120), Math.round(180 + s * 20)];
   } else if (t < 0.5) {
     const s = (t - 0.25) / 0.25;
-    return [Math.round(100 + s * 30), Math.round(140 + s * 80), Math.round(220 - s * 80)];
+    return [Math.round(100 + s * 30), Math.round(140 + s * 80), Math.round(200 - s * 60)];
   } else if (t < 0.75) {
     const s = (t - 0.5) / 0.25;
     return [Math.round(130 + s * 100), Math.round(220 - s * 30), Math.round(140 - s * 110)];

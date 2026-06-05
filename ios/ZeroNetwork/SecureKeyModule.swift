@@ -19,6 +19,15 @@
 //  in `src/security/secureKeyNative.ts` surfaces a hardware-key-missing
 //  error and refuses to insert the unsigned auth log.
 //
+//  Side-effect discipline:
+//    - `loadOrCreateKey` is the ONLY method that may create a new key.
+//      It also bumps the per-user keyId counter (idempotent on retry).
+//    - `sign`, `exportPublicKey`, `isHardwareBacked` are pure READS —
+//      they call a load-only helper that does NOT create a new key on
+//      miss, and they reject / resolve(false) if no key is present.
+//    - `deleteKey` removes BOTH the SE key and the keyId keychain entry
+//      so the next `loadOrCreateKey` starts the keyId counter at 0.
+//
 
 import Foundation
 import Security
@@ -31,6 +40,7 @@ class SecureKeyModule: NSObject {
 
   private static let service = "com.zeronetwork.securekey"
   private static let keyIdKey = "keyId"
+  private static let enrolledKey = "enrolled"
 
   /// The keychain application tag for a given user. Used to look up the
   /// user's private key inside the Secure Enclave.
@@ -47,10 +57,12 @@ class SecureKeyModule: NSObject {
       kSecClass as String:        kSecClassGenericPassword,
       kSecAttrService as String:  SecureKeyModule.service,
       kSecAttrAccount as String:  account,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
       kSecReturnData as String:   true,
     ]
     var result: CFTypeRef?
-    if SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecSuccess,
        let data = result as? Data,
        let str = String(data: data, encoding: .utf8),
        let id = Int(str) {
@@ -62,46 +74,109 @@ class SecureKeyModule: NSObject {
       kSecClass as String:        kSecClassGenericPassword,
       kSecAttrService as String:  SecureKeyModule.service,
       kSecAttrAccount as String:  account,
+      kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
       kSecValueData as String:    Data("\(newId)".utf8),
     ]
-    SecItemAdd(addQuery as CFDictionary, nil)
+    let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+    if addStatus == errSecDuplicateItem {
+      // Race: another thread wrote it first. Re-read.
+      var r2: CFTypeRef?
+      if SecItemCopyMatching(query as CFDictionary, &r2) == errSecSuccess,
+         let d2 = r2 as? Data,
+         let s2 = String(data: d2, encoding: .utf8),
+         let i2 = Int(s2) {
+        return i2
+      }
+    } else if addStatus != errSecSuccess {
+      NSLog("[SecureKey] getOrAssignKeyId: SecItemAdd failed: \(addStatus)")
+    }
     return newId
   }
 
-  /// Increments the user's `keyId`. Called when a new keypair is generated
-  /// (i.e. `loadOrCreateKey` finds no existing key).
+  /// Increments the user's `keyId` and returns the new value. Called when
+  /// a new keypair is generated (i.e. `loadOrCreateKey` finds no existing
+  /// key AND the user was previously enrolled, so this is a re-enrollment).
+  /// On first-ever enrollment we keep keyId=0 and just flip the enrolled
+  /// flag.
   @discardableResult
   private func bumpKeyId(for userId: String) -> Int {
-    let account = "\(userId).\(SecureKeyModule.keyIdKey)"
+    let keyIdAccount = "\(userId).\(SecureKeyModule.keyIdKey)"
+    let enrolledAccount = "\(userId).\(SecureKeyModule.enrolledKey)"
+
+    // Check enrolled flag (NOT the keyId) to decide whether to bump.
+    let isReenrollment = (SecItemCopyMatching([
+      kSecClass as String:        kSecClassGenericPassword,
+      kSecAttrService as String:  SecureKeyModule.service,
+      kSecAttrAccount as String:  enrolledAccount,
+      kSecReturnData as String:   true,
+    ] as CFDictionary, nil) == errSecSuccess)
+
+    if !isReenrollment {
+      // First enrollment — keep keyId at 0 and just mark as enrolled.
+      SecItemAdd([
+        kSecClass as String:        kSecClassGenericPassword,
+        kSecAttrService as String:  SecureKeyModule.service,
+        kSecAttrAccount as String:  enrolledAccount,
+        kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        kSecValueData as String:    Data("1".utf8),
+      ] as CFDictionary, nil)
+      return 0
+    }
+
+    // Re-enrollment: bump keyId.
     let current = getOrAssignKeyId(for: userId)
     let next = current + 1
     let query: [String: Any] = [
       kSecClass as String:        kSecClassGenericPassword,
       kSecAttrService as String:  SecureKeyModule.service,
-      kSecAttrAccount as String:  account,
+      kSecAttrAccount as String:  keyIdAccount,
     ]
     let attrs: [String: Any] = [
       kSecValueData as String:    Data("\(next)".utf8),
     ]
-    SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+    let status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
+    if status == errSecItemNotFound {
+      // Keychain entry was wiped; re-create with the new value.
+      var combined = query
+      for (k, v) in attrs { combined[k] = v }
+      SecItemAdd(combined as CFDictionary, nil)
+    } else if status != errSecSuccess {
+      // Defensive: delete + re-add
+      SecItemDelete(query as CFDictionary)
+      var combined = query
+      for (k, v) in attrs { combined[k] = v }
+      SecItemAdd(combined as CFDictionary, nil)
+    }
     return next
   }
 
-  // MARK: - Key management
+  // MARK: - Key management (load-only vs create-or-load)
 
-  /// Returns the user's private key from the Secure Enclave. Creates one
-  /// if none exists.
-  private func loadOrCreatePrivateKey(userId: String) -> SecKey? {
+  /// Read-only key load. Returns nil if no key exists for the user; does
+  /// NOT create. Used by sign / exportPublicKey / isHardwareBacked so a
+  /// "probe" never enrolls a phantom user.
+  private func loadPrivateKey(userId: String) -> SecKey? {
     #if targetEnvironment(simulator)
-    // Secure Enclave is not available in the iOS simulator. We fall back
-    // to a software key (regular keychain). The JS layer surfaces a banner
-    // making this visible.
-    return loadOrCreateSoftwareKey(userId: userId)
+    return loadSoftwareKey(userId: userId)
     #else
-    if let existing = loadSecureEnclaveKey(userId: userId) {
-      return existing
-    }
-    return createSecureEnclaveKey(userId: userId)
+    if let seKey = loadSecureEnclaveKey(userId: userId) { return seKey }
+    return loadSoftwareKey(userId: userId)
+    #endif
+  }
+
+  /// Idempotent key load-or-create. Returns nil on hard failure. The
+  /// `bumped` out-param reports whether this call created a new key
+  /// (so the caller can call bumpKeyId).
+  private func loadOrCreatePrivateKey(userId: String) -> (SecKey?, Bool) {
+    #if targetEnvironment(simulator)
+    if let existing = loadSoftwareKey(userId: userId) { return (existing, false) }
+    return (createSoftwareKey(userId: userId), true)
+    #else
+    if let existing = loadSecureEnclaveKey(userId: userId) { return (existing, false) }
+    if let created = createSecureEnclaveKey(userId: userId) { return (created, true) }
+    // Real device without SE: fall back to software key.
+    if let existing = loadSoftwareKey(userId: userId) { return (existing, false) }
+    return (createSoftwareKey(userId: userId), true)
     #endif
   }
 
@@ -122,7 +197,8 @@ class SecureKeyModule: NSObject {
   private func createSecureEnclaveKey(userId: String) -> SecKey? {
     // Delete any stale entry first
     SecItemDelete([
-      kSecAttrApplicationTag as String: keyTag(for: userId),
+      kSecClass as String:               kSecClassKey,
+      kSecAttrApplicationTag as String:  keyTag(for: userId),
     ] as CFDictionary)
 
     var error: Unmanaged<CFError>?
@@ -155,15 +231,7 @@ class SecureKeyModule: NSObject {
   }
   #endif
 
-  /// Software fallback (simulator only). Real devices always use the
-  /// Secure Enclave path above.
-  private func loadOrCreateSoftwareKey(userId: String) -> SecKey? {
-    if let existing = loadSoftwareKey(userId: userId) {
-      return existing
-    }
-    return createSoftwareKey(userId: userId)
-  }
-
+  /// Software fallback (simulator and real devices without SE).
   private func loadSoftwareKey(userId: String) -> SecKey? {
     let query: [String: Any] = [
       kSecClass as String:               kSecClassKey,
@@ -179,7 +247,8 @@ class SecureKeyModule: NSObject {
 
   private func createSoftwareKey(userId: String) -> SecKey? {
     SecItemDelete([
-      kSecAttrApplicationTag as String: keyTag(for: userId),
+      kSecClass as String:               kSecClassKey,
+      kSecAttrApplicationTag as String:  keyTag(for: userId),
     ] as CFDictionary)
     var error: Unmanaged<CFError>?
     let privateKey = SecKeyCreateRandomKey([
@@ -206,13 +275,19 @@ class SecureKeyModule: NSObject {
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      // Create-if-missing. Track keyId bumps.
-      let _ = self.getOrAssignKeyId(for: userId)  // ensure row exists
-      guard let privateKey = self.loadOrCreatePrivateKey(userId: userId) else {
+      // Pre-allocate keyId row so getOrAssignKeyId doesn't return 0
+      // for a never-seen user during the bump branch.
+      _ = self.getOrAssignKeyId(for: userId)
+
+      let (privateKey, wasCreated) = self.loadOrCreatePrivateKey(userId: userId)
+      guard let key = privateKey else {
         reject("E_KEY_CREATE", "Failed to create or load P-256 key for user \(userId)", nil)
         return
       }
-      guard let publicKey = SecKeyCopyPublicKey(privateKey) else {
+      if wasCreated {
+        _ = self.bumpKeyId(for: userId)
+      }
+      guard let publicKey = SecKeyCopyPublicKey(key) else {
         reject("E_KEY_EXPORT", "Failed to derive public key from private key", nil)
         return
       }
@@ -240,7 +315,8 @@ class SecureKeyModule: NSObject {
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      guard let privateKey = self.loadOrCreatePrivateKey(userId: userId) else {
+      // READ-ONLY: never create a key on a sign probe.
+      guard let privateKey = self.loadPrivateKey(userId: userId) else {
         reject("E_KEY_MISSING", "Cannot sign: no P-256 key for user \(userId)", nil)
         return
       }
@@ -270,7 +346,8 @@ class SecureKeyModule: NSObject {
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
     DispatchQueue.global(qos: .userInitiated).async {
-      guard let privateKey = self.loadOrCreatePrivateKey(userId: userId) else {
+      // READ-ONLY: never create a key on an export probe.
+      guard let privateKey = self.loadPrivateKey(userId: userId) else {
         reject("E_KEY_MISSING", "No P-256 key for user \(userId)", nil)
         return
       }
@@ -297,8 +374,8 @@ class SecureKeyModule: NSObject {
     #if targetEnvironment(simulator)
     resolve(false)
     #else
-    // We detect hardware backing by inspecting the key's `kSecAttrTokenID`.
-    guard let privateKey = loadOrCreatePrivateKey(userId: userId) else {
+    // READ-ONLY: never create a key on a hardware probe.
+    guard let privateKey = loadPrivateKey(userId: userId) else {
       resolve(false)
       return
     }
@@ -325,10 +402,33 @@ class SecureKeyModule: NSObject {
     resolver resolve: @escaping RCTPromiseResolveBlock,
     rejecter reject: @escaping RCTPromiseRejectBlock
   ) {
-    let status = SecItemDelete([
-      kSecAttrApplicationTag as String: keyTag(for: userId),
-    ] as CFDictionary)
-    resolve(status == errSecSuccess || status == errSecItemNotFound)
+    DispatchQueue.global(qos: .userInitiated).async {
+      // 1. Delete the private key (any class that bears the tag).
+      let keyStatus = SecItemDelete([
+        kSecClass as String:               kSecClassKey,
+        kSecAttrApplicationTag as String:  self.keyTag(for: userId),
+      ] as CFDictionary)
+      let keyOk = (keyStatus == errSecSuccess || keyStatus == errSecItemNotFound)
+
+      // 2. Delete the keyId counter so the next loadOrCreateKey starts at 0.
+      let keyIdStatus = SecItemDelete([
+        kSecClass as String:        kSecClassGenericPassword,
+        kSecAttrService as String:  SecureKeyModule.service,
+        kSecAttrAccount as String:  "\(userId).\(SecureKeyModule.keyIdKey)",
+      ] as CFDictionary)
+      let keyIdOk = (keyIdStatus == errSecSuccess || keyIdStatus == errSecItemNotFound)
+
+      // 3. Delete the enrolled flag so the next loadOrCreateKey treats
+      //    itself as a first-time enrollment (keyId stays at 0).
+      let enrolledStatus = SecItemDelete([
+        kSecClass as String:        kSecClassGenericPassword,
+        kSecAttrService as String:  SecureKeyModule.service,
+        kSecAttrAccount as String:  "\(userId).\(SecureKeyModule.enrolledKey)",
+      ] as CFDictionary)
+      let enrolledOk = (enrolledStatus == errSecSuccess || enrolledStatus == errSecItemNotFound)
+
+      resolve(keyOk && keyIdOk && enrolledOk)
+    }
   }
 
   @objc(getKeyId:resolver:rejecter:)
@@ -351,7 +451,10 @@ class SecureKeyModule: NSObject {
     // If we can create a test key, the SE is available. We delete the
     // test key immediately. This probe is cheap (~1ms).
     let probeTag = Data("\(SecureKeyModule.service).__probe__".utf8)
-    SecItemDelete([kSecAttrApplicationTag as String: probeTag] as CFDictionary)
+    SecItemDelete([
+      kSecClass as String:               kSecClassKey,
+      kSecAttrApplicationTag as String:  probeTag,
+    ] as CFDictionary)
     var error: Unmanaged<CFError>?
     let probe = SecKeyCreateRandomKey([
       kSecAttrKeyType as String:            kSecAttrKeyTypeECSECPrimeRandom,
@@ -362,8 +465,8 @@ class SecureKeyModule: NSObject {
       ],
     ] as CFDictionary, &error)
     if probe != nil { return "Secure Enclave" }
-    // No SE available — would-be-hardware device, fall back to keychain
-    return "Keychain (Secure Enclave unavailable on this device)"
+    // No SE available — would-be-hardware device, fall back to keychain.
+    return "Software (Secure Enclave unavailable on this device)"
     #endif
   }
 }

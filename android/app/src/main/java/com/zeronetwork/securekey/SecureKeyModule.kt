@@ -14,6 +14,7 @@ import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.PublicKey
 import java.security.Signature
+import java.security.interfaces.ECPublicKey
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.X509EncodedKeySpec
 import android.util.Base64
@@ -51,6 +52,12 @@ import android.util.Base64
  * Promise rejection on failure. There is NO HMAC fallback. The JS layer in
  * `src/security/secureKeyNative.ts` surfaces the error and refuses to
  * insert the unsigned auth log.
+ *
+ * keyId discipline: the first call to `loadOrCreateKey` for a brand-new
+ * user resolves with keyId=0 and stores an "enrolled" flag. Subsequent
+ * re-enrollments (deleteKey → loadOrCreateKey) bump the keyId. This
+ * matches the contract on iOS and gives the server a monotonic identifier
+ * that distinguishes successive keys for the same user.
  */
 class SecureKeyModule(reactContext: ReactApplicationContext) :
     ReactContextBaseJavaModule(reactContext) {
@@ -60,6 +67,7 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
     private const val ANDROID_KEYSTORE = "AndroidKeyStore"
     private const val KEY_ALIAS_PREFIX = "com.zeronetwork.p256."
     private const val KEY_ID_PREF = "com.zeronetwork.p256.keyid."
+    private const val ENROLLED_PREF = "com.zeronetwork.p256.enrolled."
     private const val SHARED_PREFS = "com.zeronetwork.securekey"
 
     // ── OFF by default. Do not flip to `true` without verifying the
@@ -71,6 +79,7 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
 
   private fun aliasFor(userId: String): String = "$KEY_ALIAS_PREFIX$userId"
   private fun keyIdPrefKey(userId: String): String = "$KEY_ID_PREF$userId"
+  private fun enrolledPrefKey(userId: String): String = "$ENROLLED_PREF$userId"
 
   // ─── SharedPreferences (keyId is not secret, just a monotonic counter) ──
   private fun getOrAssignKeyId(userId: String): Int {
@@ -81,7 +90,29 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
     return 0
   }
 
-  private fun bumpKeyId(userId: String): Int {
+  private fun isPreviouslyEnrolled(userId: String): Boolean {
+    val prefs = reactApplicationContext.getSharedPreferences(SHARED_PREFS, 0)
+    return prefs.getBoolean(enrolledPrefKey(userId), false)
+  }
+
+  private fun markEnrolled(userId: String) {
+    val prefs = reactApplicationContext.getSharedPreferences(SHARED_PREFS, 0)
+    prefs.edit().putBoolean(enrolledPrefKey(userId), true).apply()
+  }
+
+  /**
+   * Increment the user's keyId. Only called when a new keypair is
+   * generated for a user who was previously enrolled (i.e. a true
+   * re-enrollment). For first-time enrollment we keep keyId=0 and just
+   * mark the enrolled flag, so the very first auth log has keyId=0 as
+   * the contract requires.
+   */
+  private fun bumpKeyIdIfReenrolled(userId: String): Int {
+    if (!isPreviouslyEnrolled(userId)) {
+      // First enrollment — keep at 0 and remember we've enrolled.
+      markEnrolled(userId)
+      return 0
+    }
     val prefs = reactApplicationContext.getSharedPreferences(SHARED_PREFS, 0)
     val key = keyIdPrefKey(userId)
     val next = getOrAssignKeyId(userId) + 1
@@ -140,6 +171,10 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
     }
   }
 
+  /**
+   * Load-only helper. Throws if no key exists. Used by sign, exportPublicKey,
+   * and isHardwareBacked so a "probe" never creates a phantom user.
+   */
   private fun loadPrivateKey(userId: String): PrivateKey {
     val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
     val entry = ks.getEntry(aliasFor(userId), null) as? KeyStore.PrivateKeyEntry
@@ -147,21 +182,38 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
     return entry.privateKey
   }
 
+  /**
+   * Idempotent load-or-create. Returns the loaded key and a flag indicating
+   * whether a new key was just created (so the caller can decide whether
+   * to bump the keyId).
+   */
+  private fun loadOrCreatePrivateKey(userId: String): Pair<PrivateKey, Boolean> {
+    val alias = aliasFor(userId)
+    val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+    if (ks.containsAlias(alias)) {
+      val entry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry
+          ?: throw IllegalStateException("Alias exists but cannot be loaded: $alias")
+      return entry.privateKey to false
+    }
+    generateKeyPair(userId)
+    val newEntry = ks.getEntry(alias, null) as? KeyStore.PrivateKeyEntry
+        ?: throw IllegalStateException("generateKeyPair succeeded but alias not found: $alias")
+    return newEntry.privateKey to true
+  }
+
   // ─── React Native bridge methods ─────────────────────────────────────────
 
   @ReactMethod
   fun loadOrCreateKey(userId: String, promise: Promise) {
     try {
-      val alias = aliasFor(userId)
-      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-      val isNew = !ks.containsAlias(alias)
-      if (isNew) {
-        generateKeyPair(userId)
-        bumpKeyId(userId)
+      val (privateKey, wasCreated) = loadOrCreatePrivateKey(userId)
+      if (wasCreated) {
+        bumpKeyIdIfReenrolled(userId)
       } else {
         getOrAssignKeyId(userId) // ensure row exists
       }
-      val publicKey = ks.getCertificate(alias).publicKey
+      val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+      val publicKey = ks.getCertificate(aliasFor(userId)).publicKey
       val sec1 = encodeSec1Uncompressed(publicKey)
       val keyId = getOrAssignKeyId(userId)
       val map: WritableMap = Arguments.createMap().apply {
@@ -187,12 +239,16 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
   @ReactMethod
   fun sign(userId: String, payload: String, promise: Promise) {
     try {
+      // READ-ONLY: loadPrivateKey throws if no key exists. Never
+      // auto-create on a sign probe.
       val privateKey = loadPrivateKey(userId)
       val sig = Signature.getInstance("SHA256withECDSA")
       sig.initSign(privateKey)
       sig.update(payload.toByteArray(Charsets.UTF_8))
       val derSignature = sig.sign()
       promise.resolve(Base64.encodeToString(derSignature, Base64.NO_WRAP))
+    } catch (e: IllegalStateException) {
+      promise.reject("E_KEY_MISSING", e.message ?: "No P-256 key for $userId", e)
     } catch (e: Throwable) {
       promise.reject("E_SIGN", "P-256 signing failed: ${e.message}", e)
     }
@@ -201,12 +257,16 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
   @ReactMethod
   fun exportPublicKey(userId: String, promise: Promise) {
     try {
+      // READ-ONLY: throw if no key.
+      loadPrivateKey(userId)
       val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
       val publicKey = ks.getCertificate(aliasFor(userId)).publicKey
       val sec1 = encodeSec1Uncompressed(publicKey)
       promise.resolve(Base64.encodeToString(sec1, Base64.NO_WRAP))
+    } catch (e: IllegalStateException) {
+      promise.reject("E_KEY_MISSING", e.message ?: "No P-256 key for $userId", e)
     } catch (e: Throwable) {
-      promise.reject("E_KEY_MISSING", "Cannot export public key for $userId: ${e.message}", e)
+      promise.reject("E_PUB_EXPORT", "Cannot export public key for $userId: ${e.message}", e)
     }
   }
 
@@ -239,10 +299,22 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
   fun deleteKey(userId: String, promise: Promise) {
     try {
       val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-      val deleted = ks.deleteEntry(aliasFor(userId))
-      reactApplicationContext.getSharedPreferences(SHARED_PREFS, 0)
-          .edit().remove(keyIdPrefKey(userId)).apply()
-      promise.resolve(deleted)
+      val alias = aliasFor(userId)
+      val hadEntry = ks.containsAlias(alias)
+      if (hadEntry) {
+        ks.deleteEntry(alias)
+      }
+      // Clear keyId counter AND the enrolled flag so the next
+      // loadOrCreateKey starts at keyId=0 (first-time enrollment).
+      val prefs = reactApplicationContext.getSharedPreferences(SHARED_PREFS, 0)
+      prefs.edit()
+          .remove(keyIdPrefKey(userId))
+          .remove(enrolledPrefKey(userId))
+          .apply()
+      // KeyStore.deleteEntry returns void (Unit in Kotlin), which the
+      // RN bridge marshals as null. Resolve with a Boolean that
+      // matches the JS contract.
+      promise.resolve(hadEntry)
     } catch (e: Throwable) {
       promise.reject("E_DELETE", "Failed to delete P-256 key: ${e.message}", e)
     }
@@ -270,21 +342,46 @@ class SecureKeyModule(reactContext: ReactApplicationContext) :
   }
 
   /**
-   * Encode an ECPublicKey as SEC1 uncompressed (65 bytes starting with 0x04).
-   * AndroidKeyStore returns SPKI (SubjectPublicKeyInfo) which is ~91 bytes
-   * for P-256. We strip the SPKI header to expose the raw SEC1 point.
+   * Encode an ECPublicKey as SEC1 uncompressed (65 bytes starting with
+   * 0x04). AndroidKeyStore returns SPKI (SubjectPublicKeyInfo) which is
+   * ~91 bytes for P-256. We re-parse the SPKI through KeyFactory to get
+   * the ECPublicKey and then reconstruct the uncompressed point from
+   * the affine X/Y coordinates — this is structurally correct and does
+   * NOT depend on byte offsets that vary across algorithm OIDs (e.g.
+   * secp384r1's 0x04 byte inside the OID value).
    */
   private fun encodeSec1Uncompressed(publicKey: PublicKey): ByteArray {
-    val spki = publicKey.encoded  // X.509 SPKI, 91 bytes for P-256
-    // SPKI structure for EC public key:
-    //   SEQUENCE { algorithm OID, BIT STRING { 04 || X(32) || Y(32) } }
-    // The BIT STRING tag + length is 2-3 bytes, then the inner content
-    // starts with 0x04 (uncompressed point indicator).
-    var idx = 0
-    while (idx < spki.size - 2 && spki[idx] != 0x04.toByte()) idx++
-    if (idx >= spki.size - 2) {
-      throw IllegalStateException("Could not locate SEC1 point in SPKI")
+    return when (publicKey) {
+      is ECPublicKey -> {
+        val w = publicKey.w  // ECPoint
+        val x = w.affineX.toByteArray().dropLeadingZero()
+        val y = w.affineY.toByteArray().dropLeadingZero()
+        // Pad X and Y to 32 bytes (P-256) so the 0x04 || X || Y form
+        // is exactly 65 bytes.
+        val xPadded = ByteArray(32)
+        val yPadded = ByteArray(32)
+        val xOff = 32 - x.size
+        val yOff = 32 - y.size
+        System.arraycopy(x, 0, xPadded, xOff, x.size)
+        System.arraycopy(y, 0, yPadded, yOff, y.size)
+        byteArrayOf(0x04) + xPadded + yPadded
+      }
+      else -> {
+        // Fallback: re-decode SPKI via KeyFactory for any non-EC
+        // (defensive — AndroidKeyStore EC keys are always ECPublicKey).
+        val spki = publicKey.encoded
+        val kf = KeyFactory.getInstance("EC")
+        val ec = kf.generatePublic(X509EncodedKeySpec(spki)) as ECPublicKey
+        return encodeSec1Uncompressed(ec)
+      }
     }
-    return spki.copyOfRange(idx, idx + 65)
+  }
+
+  private fun ByteArray.dropLeadingZero(): ByteArray {
+    return if (this.isNotEmpty() && this[0] == 0.toByte() && this.size > 1) {
+      this.copyOfRange(1, this.size)
+    } else {
+      this
+    }
   }
 }

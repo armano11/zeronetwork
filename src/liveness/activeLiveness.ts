@@ -86,17 +86,6 @@ export function generateChallengeState(): ChallengeState {
   };
 }
 
-/**
- * Reset the liveness session state. Exposed for tests and for callers that
- * want to forcibly abandon a session in progress.
- */
-export function resetLivenessSession(): void {
-  // No persistent session state in this implementation — the session lives
-  // in a ref owned by the caller. This function exists so the public API
-  // can be called from tests / diagnostics without crashing.
-  return;
-}
-
 // ─── State Machine Evaluator ──────────────────────────────────────────────────
 
 export interface EvalResult {
@@ -142,7 +131,8 @@ function checkBlinkTransition(
 }
 
 function checkNodBaseline(state: ChallengeState, landmarks: FaceLandmarks): ChallengeState {
-  const window = state.pitchWindow ?? [];
+  // Clone the array to avoid mutating shared state across state copies
+  const window = [...(state.pitchWindow ?? [])];
   window.push(landmarks.pitchAngle);
   if (window.length > NOD_BASELINE_SAMPLES) window.shift();
   // Only set baseline when the last N samples are stable (stdev < threshold).

@@ -74,6 +74,16 @@ export async function initDB(): Promise<void> {
   initPromise = (async () => {
     const handle = open({name: 'zero_network.db'});
     _db = handle;
+
+    // DEV-ONLY: destructive reset when explicitly requested
+    if (__DEV__ && process.env.RESET_DB === 'true') {
+      console.warn('[DB] DESTRUCTIVE RESET requested — wiping all data');
+      const {DESTRUCTIVE_RESET_STATEMENTS} = await import('./schema');
+      for (const stmt of DESTRUCTIVE_RESET_STATEMENTS) {
+        await handle.execute(stmt).catch(() => {});
+      }
+    }
+
     for (const stmt of ALL_SCHEMA_STATEMENTS) {
       try {
         await handle.execute(stmt);

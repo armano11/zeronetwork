@@ -4,42 +4,25 @@
  * fake-session / fake-encryption claims.
  */
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, StatusBar, ScrollView, Animated, Platform, useWindowDimensions} from 'react-native';
+import {View, Text, TouchableOpacity, StyleSheet, SafeAreaView, StatusBar, ScrollView, Animated, Platform, useWindowDimensions, Image} from 'react-native';
 import {useNavigation, useFocusEffect} from '@react-navigation/native';
 import NetInfo, {type NetInfoState} from '@react-native-community/netinfo';
 import {getAllEnrolledUsers, getPendingCount, getRecentAuthLogs, type EnrolledUser, type AuthLog} from '../database/db';
 import {hardwareLabel} from '../security/secureStorage';
-import {getInferenceMode} from '../ai/inference';
 import {T} from '../theme';
 import {ShimmerButton} from '../components/ShimmerButton';
 
 const GridBackground = React.memo(function GridBackground() {
-  const {width: W, height: H} = useWindowDimensions();
-  const dots = useMemo(() => {
-    const arr: React.ReactNode[] = [];
-    const cols = Math.ceil(W / 24) + 1;
-    const rows = Math.ceil(H / 22) + 1;
-    for (let i = 0; i < cols; i++) {
-      for (let j = 0; j < rows; j++) {
-        arr.push(
-          <View
-            key={`${i}-${j}`}
-            style={{
-              position: 'absolute',
-              left: i * 24 + 14,
-              top: j * 22 + 12,
-              width: 2,
-              height: 2,
-              borderRadius: 1,
-              backgroundColor: 'rgba(139, 92, 246, 0.12)',
-            }}
-          />,
-        );
-      }
-    }
-    return arr;
-  }, [W, H]);
-  return <View pointerEvents="none" style={StyleSheet.absoluteFill}>{dots}</View>;
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <Image 
+        source={{uri: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAuSURBVFhH7cExAQAAAMKg9U9tCy8gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4F0NdAABo1g0XQAAAABJRU5ErkJggg=='}} 
+        style={StyleSheet.absoluteFill}
+        resizeMode="repeat" 
+        opacity={0.12}
+      />
+    </View>
+  );
 });
 
 export default function HomeScreen() {
@@ -68,7 +51,15 @@ export default function HomeScreen() {
     }
   }, []);
 
-  useFocusEffect(useCallback(() => { refresh(); }, [refresh]));
+  useFocusEffect(useCallback(() => {
+    let cancelled = false;
+    (async () => {
+      try { await refresh(); } catch (e) {
+        if (!cancelled) console.error('[HomeScreen] Focus refresh failed:', e);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [refresh]));
 
   useEffect(() => {
     hardwareLabel().then(setHwLabel).catch(() => setHwLabel('Software key'));
@@ -104,7 +95,6 @@ export default function HomeScreen() {
   }, [glowAnim]);
 
   const isOnline = net?.isConnected === true && net?.isInternetReachable !== false;
-  const inferenceMode = getInferenceMode();
   const modeLabel = !isOnline ? 'OFFLINE' : pendingSync > 0 ? 'SYNCING' : 'ONLINE';
   const modeColor = !isOnline ? T.green : pendingSync > 0 ? T.amber : T.purple;
 
@@ -132,13 +122,7 @@ export default function HomeScreen() {
         </View>
       </View>
 
-      {inferenceMode === 'demo' && (
-        <View style={s.demoBanner}>
-          <Text style={s.demoBannerText}>
-            DEMO MODE · Synthetic embedding · Real TFLite adapter active · drop in EdgeFace-XS .tflite to upgrade
-          </Text>
-        </View>
-      )}
+
 
       <View style={s.hero}>
         <GridBackground />
@@ -315,6 +299,5 @@ const s = StyleSheet.create({
   logMeta:        {color: T.textMuted},
   logChip:        {borderWidth: 1, borderRadius: 4, paddingHorizontal: 5, paddingVertical: 2},
   logChipText:    {fontSize: 8, fontWeight: '800', letterSpacing: 1, fontFamily: T.mono},
-  demoBanner:    {backgroundColor: T.amberDeep, paddingVertical: 6, paddingHorizontal: 16, borderBottomColor: T.border, borderBottomWidth: 1, alignItems: 'center'},
-  demoBannerText:{color: T.amber, fontSize: 10, fontWeight: '700', letterSpacing: 0.5, textAlign: 'center'},
+
 });
